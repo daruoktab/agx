@@ -9,13 +9,11 @@ from __future__ import annotations
 import argparse
 import base64
 import codecs
-import fcntl
 import hashlib
 import json
 import os
 import random
 import re
-import selectors
 import shlex
 import shutil
 import subprocess
@@ -31,7 +29,9 @@ from pathlib import Path
 from typing import Any, Callable, Iterator
 
 def get_self_entrypoint_path() -> Path:
-    """获取当前程序的可执行入口路径（兼容源码文件直接运行与 zipapp 单文件二进制归档运行）。"""
+    """Use the same entry point for detached workers as the parent runtime."""
+    if _private_entry is not None:
+        return _private_entry
     loader_archive = getattr(globals().get("__loader__"), "archive", None)
     if loader_archive:
         return Path(str(loader_archive)).resolve()
@@ -51,6 +51,14 @@ def _is_bundled_archive() -> bool:
 SCRIPT_DIR = Path(__file__).resolve().parent
 if not _is_bundled_archive() and str(SCRIPT_DIR) not in sys.path:
     sys.path.insert(0, str(SCRIPT_DIR))
+
+
+import agx_platform
+
+try:
+    import agx_native as _native
+except ModuleNotFoundError:
+    _native = None  # Standalone source and Unix zipapp builds.
 
 
 def _resolve_base_dir() -> Path:
@@ -94,6 +102,35 @@ STATE_FILE = BASE_DIR / "session_state.json"
 STATE_LOCK_FILE = BASE_DIR / ".session_state.lock"
 ENV_FILE = BASE_DIR / "session.env"
 REPL_HISTORY_FILE = BASE_DIR / ".repl_history"
+_private_entry: Path | None = None
+_private_codec = None
+
+
+def use_private_store(codec, entry: Path) -> None:
+    """Opt in only from the experimental Windows worker entry point."""
+    global _private_entry, _private_codec, STATE_FILE, COOKIE_FILE
+    _private_entry, _private_codec = entry, codec
+    STATE_FILE = BASE_DIR / "state.dpapi"
+    COOKIE_FILE = BASE_DIR / "cookie.dpapi"
+
+
+def _storage_scope(purpose: str) -> str:
+    if purpose.startswith(("task:", "relay:")):
+        return f"{BASE_DIR.name}:{purpose}"
+    return purpose
+
+
+def encode_private(text: str, purpose: str) -> bytes:
+    raw = text.encode("utf-8")
+    return _private_codec.protect(raw, _storage_scope(purpose)) if _private_codec else raw
+
+
+def read_private(path: Path, purpose: str) -> str:
+    if _private_codec:
+        return _private_codec.unprotect(path.read_bytes(), _storage_scope(purpose)).decode("utf-8")
+    return path.read_text(encoding="utf-8")
+
+
 _STATE_LOCK = threading.RLock()
 _STATE_FLOCK_DEPTH = 0
 _XSRF_LOCK = threading.RLock()
@@ -112,7 +149,7 @@ def _state_flock() -> Iterator[None]:
                 os.chmod(STATE_LOCK_FILE, 0o600)
             except OSError:
                 pass
-            fcntl.flock(fd, fcntl.LOCK_EX)
+            agx_platform.flock(fd, agx_platform.LOCK_EX)
         _STATE_FLOCK_DEPTH += 1
         try:
             yield
@@ -120,7 +157,7 @@ def _state_flock() -> Iterator[None]:
             _STATE_FLOCK_DEPTH -= 1
             if _STATE_FLOCK_DEPTH == 0 and fd is not None:
                 try:
-                    fcntl.flock(fd, fcntl.LOCK_UN)
+                    agx_platform.flock(fd, agx_platform.LOCK_UN)
                 finally:
                     os.close(fd)
 
@@ -289,17 +326,17 @@ TERMINAL_PHASES = frozenset({
 })
 
 FLAG_LABELS = {
-    "45771354": "Bidi WebChannel 总开关 (enableBidiStreamingForChat)",
-    "45863277": "Bidi 放行 mode 42/43",
-    "45829880": "默认 Agent featureMode",
-    "45833684": "多轮会话走 field 72 (ZCb)",
-    "45859526": "Bidi 连接预热 (Ame)",
-    "45841767": "非 Oxygen 270s 自动续传 (QK)",
-    "45874530": "Oxygen 后端路由 (KGb)",
-    "45894192": "Oxygen Steering 复用 (BGb)",
-    "45806759": "SSE 流开关 (Lme)",
-    "45428920": "BotGuard 签名开关 (qOb)",
-    "45842498": "MCP 工具能力位",
+    "45771354": "Bidi WebChannel master switch (enableBidiStreamingForChat)",
+    "45863277": "Bidi access for modes 42 and 43",
+    "45829880": "Default Agent featureMode",
+    "45833684": "Field 72 for multi-turn conversations (ZCb)",
+    "45859526": "Bidi connection warmup (Ame)",
+    "45841767": "Non-Oxygen automatic resume after 270s (QK)",
+    "45874530": "Oxygen backend routing (KGb)",
+    "45894192": "Oxygen Steering reuse (BGb)",
+    "45806759": "SSE streaming toggle (Lme)",
+    "45428920": "BotGuard signature toggle (qOb)",
+    "45842498": "MCP tool capability flag",
 }
 
 FEATURE_MODE_MAP = {
@@ -694,9 +731,11 @@ def write_secret_file(path: Path, content: str) -> None:
         tmp_name = f".{path.name}.{os.getpid()}.{threading.get_ident()}.{uuid.uuid4().hex[:8]}.tmp"
         tmp_path = path.parent / tmp_name
         try:
-            fd = os.open(str(tmp_path), os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
-            with os.fdopen(fd, "w", encoding="utf-8") as fh:
-                fh.write(content)
+            purpose = "state" if path == STATE_FILE else "cookie" if path == COOKIE_FILE else path.name
+            encoded = encode_private(content, purpose)
+            fd = os.open(str(tmp_path), os.O_WRONLY | os.O_CREAT | os.O_EXCL | getattr(os, "O_BINARY", 0), 0o600)
+            with os.fdopen(fd, "wb") as fh:
+                fh.write(encoded)
             os.chmod(tmp_path, 0o600)
             os.replace(tmp_path, path)
             os.chmod(path, 0o600)
@@ -711,12 +750,10 @@ def write_secret_file(path: Path, content: str) -> None:
 def mask_secret(value: str, show_secrets: bool = False) -> str:
     """默认对凭证和账号标识脱敏，避免终端直接泄露。"""
     if not value:
-        return "(空)"
+        return "(empty)"
     if show_secrets:
         return value
-    if len(value) <= 10:
-        return f"{value[:2]}***{value[-2:]}" if len(value) > 4 else "***"
-    return f"{value[:6]}...{value[-4:]}"
+    return "***"
 
 
 def normalize_cookie_pairs(cookie_str: str) -> str:
@@ -1204,13 +1241,13 @@ def check_cookie_health(cookies: dict[str, str]) -> dict[str, Any]:
     if has_sapisid:
         sapisidhash_source = "SAPISID"
     elif has_3p:
-        sapisidhash_source = "__Secure-3PAPISID (回退)"
+        sapisidhash_source = "__Secure-3PAPISID (fallback)"
     else:
         sapisidhash_source = ""
 
     missing_signing = []
     if not sapisidhash_source:
-        missing_signing.append("SAPISID 或 __Secure-3PAPISID")
+        missing_signing.append("SAPISID or __Secure-3PAPISID")
     if not has_1p:
         missing_signing.append("__Secure-1PAPISID")
     if not has_3p:
@@ -1365,10 +1402,12 @@ def _build_curl_config(
     write_out: str | None = None,
     https_only: bool = False,
     max_redirs: int | None = None,
+    body_text: str | None = None,
 ) -> str:
     """构造传递给系统 `curl -K` 的安全配置文本（避免 Cookie/XSRF/body 暴露在 ps aux 或触碰 ARG_MAX）。"""
     eff_ua = user_agent or _get_effective_user_agent()
     lines = [
+        "globoff",
         f'url = "{_curl_cfg_escape(url)}"',
         f'user-agent = "{_curl_cfg_escape(eff_ua)}"',
     ]
@@ -1383,6 +1422,8 @@ def _build_curl_config(
     if method and method.upper() != "GET":
         lines.append(f'request = "{_curl_cfg_escape(method.upper())}"')
     if follow_redirects:
+        if headers or body_file or body_text is not None:
+            raise ValueError("Automatic redirects require a public request")
         lines.append("location")
     if include_headers:
         lines.append("include")
@@ -1397,7 +1438,37 @@ def _build_curl_config(
         lines.append(f'header = "{_curl_cfg_escape(hdr)}"')
     if body_file is not None:
         lines.append(f'data-binary = "@{_curl_cfg_escape(body_file)}"')
+    if body_text is not None:
+        if "\0" in body_text or body_file is not None:
+            raise ValueError("Invalid text payload")
+        encoded = (body_text.replace("\\", "\\\\").replace('"', '\\"')
+                   .replace("\r", "\\r").replace("\n", "\\n").replace("\t", "\\t"))
+        lines.append(f'data-raw = "{encoded}"')
     return "\n".join(lines) + "\n"
+
+
+def _start_curl_stream(config: str) -> subprocess.Popen:
+    # No header file or credentials in the argument list, even on abrupt worker exit.
+    proc = subprocess.Popen(
+        ["curl", "-q", "-sS", "-N", "-K", "-"], stdin=subprocess.PIPE,
+        stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, bufsize=0,
+    )
+    assert proc.stdin is not None
+    try:
+        with proc.stdin:
+            remaining = memoryview(config.encode("utf-8"))
+            while remaining:
+                count = proc.stdin.write(remaining)
+                if not count:
+                    raise BrokenPipeError("curl input closed")
+                remaining = remaining[count:]
+    except BaseException:
+        proc.kill()
+        proc.wait()
+        if proc.stdout:
+            proc.stdout.close()
+        raise
+    return proc
 
 
 def _write_temp_secret_bytes(dir_path: Path, filename: str, data: bytes) -> Path:
@@ -1408,6 +1479,20 @@ def _write_temp_secret_bytes(dir_path: Path, filename: str, data: bytes) -> Path
         fh.write(data)
     os.chmod(fpath, 0o600)
     return fpath
+
+
+def _redirect_origin(url: str) -> tuple[str, str, int]:
+    try:
+        parsed = urllib.parse.urlsplit(url)
+        if (parsed.scheme in ("http", "https") and parsed.hostname
+                and parsed.username is None and "\\" not in parsed.netloc):
+            port = parsed.port
+            if port is None:
+                port = 443 if parsed.scheme == "https" else 80
+            return parsed.scheme, parsed.hostname, port
+    except ValueError:
+        pass
+    raise RuntimeError("Invalid redirect origin")
 
 
 def run_curl_request(
@@ -1429,38 +1514,65 @@ def run_curl_request(
     status_marker = "\n__HTTP_STATUS__:"
     url_marker = "\n__EFFECTIVE_URL__:"
     write_out = f"{status_marker}%{{http_code}}{url_marker}%{{url_effective}}" if with_meta else None
+    # curl forwards arbitrary custom headers across origins with --location.
+    # Only public share links may follow redirects without checking each hop.
+    guarded = follow_redirects and bool(headers or body is not None)
+    redirect_marker = "\n__REDIRECT_URL__:"
+    if guarded:
+        origin = _redirect_origin(url)
+        write_out = (write_out or "") + redirect_marker + "%{redirect_url}"
+    remaining = 5 if max_redirs is None else max(0, max_redirs)
     conn_to = min(_get_effective_connect_timeout(), max(1, int(timeout)))
 
     with tempfile.TemporaryDirectory(prefix="agx_") as tmpdir:
         os.chmod(tmpdir, 0o700)
         body_path: str | None = None
-        if body is not None:
-            raw_bytes = body.encode("utf-8") if isinstance(body, str) else body
-            body_path = str(_write_temp_secret_bytes(Path(tmpdir), "body.bin", raw_bytes))
+        inline = body if isinstance(body, str) else None
+        if isinstance(body, bytes):
+            try:
+                inline = body.decode("utf-8")
+            except UnicodeDecodeError:
+                if _private_codec:
+                    raise ValueError("Protected transport requires UTF-8 payloads") from None
+                body_path = str(_write_temp_secret_bytes(Path(tmpdir), "body.bin", body))
 
-        cfg_text = _build_curl_config(
-            url=url,
-            method=method,
-            headers=headers,
-            body_file=body_path,
-            follow_redirects=follow_redirects,
-            include_headers=include_headers,
-            connect_timeout=conn_to,
-            max_time=timeout,
-            write_out=write_out,
-            https_only=https_only,
-            max_redirs=max_redirs,
-        )
-        proc = subprocess.run(
-            ["curl", "-sS", "-K", "-"],
-            input=cfg_text.encode("utf-8"),
-            capture_output=True,
-            timeout=timeout + 5,
-        )
-        if proc.returncode != 0:
-            err = proc.stderr.decode("utf-8", errors="replace").strip() or f"exit code {proc.returncode}"
-            raise RuntimeError(f"curl 执行失败: {err}")
-        out = proc.stdout.decode("utf-8", errors="replace")
+        while True:
+            cfg_text = _build_curl_config(
+                url=url,
+                method=method,
+                headers=headers,
+                body_file=body_path,
+                body_text=inline,
+                follow_redirects=follow_redirects and not guarded,
+                include_headers=include_headers,
+                connect_timeout=conn_to,
+                max_time=timeout,
+                write_out=write_out,
+                https_only=https_only,
+                max_redirs=max_redirs,
+            )
+            proc = subprocess.run(
+                ["curl", "-q", "-sS", "-K", "-"],
+                input=cfg_text.encode("utf-8"),
+                capture_output=True,
+                timeout=timeout + 5,
+            )
+            if proc.returncode != 0:
+                raise RuntimeError(f"curl failed: exit code {proc.returncode}")
+            out = proc.stdout.decode("utf-8", errors="replace")
+            if not guarded:
+                break
+            out, marker, target = out.rpartition(redirect_marker)
+            if not marker:
+                raise RuntimeError("Missing curl redirect metadata")
+            if not target:
+                break
+            if _redirect_origin(target) != origin:
+                raise RuntimeError("Blocked cross-origin redirect. Check your sign-in session.")
+            if remaining == 0:
+                raise RuntimeError("Too many redirects")
+            remaining -= 1
+            url = target
 
     if not with_meta:
         return "", "", out
@@ -1479,7 +1591,7 @@ def run_curl_request(
 
 def run_curl(args: list[str], timeout: int = 30) -> str:
     """执行系统 curl 命令并返回 stdout 文本（兼容直传参数调用）。"""
-    cmd = ["curl"] + args
+    cmd = ["curl", "-q"] + args
     proc = subprocess.run(
         cmd,
         capture_output=True,
@@ -1489,8 +1601,7 @@ def run_curl(args: list[str], timeout: int = 30) -> str:
         timeout=timeout,
     )
     if proc.returncode != 0:
-        err = proc.stderr.strip() or f"exit code {proc.returncode}"
-        raise RuntimeError(f"curl 执行失败: {err}")
+        raise RuntimeError(f"curl failed: exit code {proc.returncode}")
     return proc.stdout
 
 
@@ -1505,10 +1616,12 @@ def run_curl_with_status(args: list[str], timeout: int = 30) -> tuple[str, str]:
 
 
 def load_cookie(cookie_file: Path | None = None) -> str:
+    if _private_codec:
+        return parse_cookie_input(read_private(cookie_file or COOKIE_FILE, "cookie"))
     """按优先级加载 Cookie：显式文件 > 环境变量 GEMINI_COOKIE > 默认 cookie.txt。"""
     if cookie_file is not None:
         if not cookie_file.exists():
-            raise FileNotFoundError(f"未找到指定的 Cookie 文件: {cookie_file}")
+            raise FileNotFoundError(f"Cookie file not found: {cookie_file}")
         return parse_cookie_input(cookie_file.read_text(encoding="utf-8"))
 
     env_cookie = os.environ.get("GEMINI_COOKIE", "").strip()
@@ -1526,7 +1639,7 @@ def load_state() -> dict[str, Any]:
         if not STATE_FILE.exists():
             return {}
         try:
-            data = json.loads(STATE_FILE.read_text(encoding="utf-8"))
+            data = json.loads(read_private(STATE_FILE, "state"))
             return data if isinstance(data, dict) else {}
         except (json.JSONDecodeError, OSError):
             return {}
@@ -1628,13 +1741,21 @@ def save_state(state: dict[str, Any]) -> None:
         )
 
 
+def _session_env_enabled() -> bool:
+    if _private_codec:
+        return False
+    return os.environ.get("AGX_WRITE_SESSION_ENV", "0" if os.name == "nt" else "1") == "1"
+
+
 def save_env_file(state: dict[str, Any]) -> None:
     """生成可直接 source 的环境变量文件（不硬编码明文 Cookie）。"""
+    if not _session_env_enabled():
+        return
     defaults = get_effective_defaults(state)
     rpc_prefix = normalize_rpc_prefix(str(state.get("rpc_prefix", DEFAULT_RPC_PREFIX)))
     cookie_path_q = shlex.quote(str(COOKIE_FILE))
     lines = [
-        "# 由 agx sync 自动生成；可安全 source",
+        "# Generated by agx sync. Safe to source.",
         f'if [ -f {cookie_path_q} ]; then export GEMINI_COOKIE="$(cat {cookie_path_q})"; fi',
         f"export GEMINI_BL={shlex.quote(str(state.get('bl', DEFAULT_BL)))}",
         f"export GEMINI_FSID={shlex.quote(str(state.get('f_sid', '')))}",
@@ -1656,11 +1777,11 @@ def parse_wiz_global_data(html: str) -> dict[str, Any]:
     """从 /agent 页面 HTML 使用 JSONDecoder.raw_decode 稳健提取 window.WIZ_global_data。"""
     match = re.search(r"window\.WIZ_global_data\s*=\s*", html)
     if not match:
-        raise ValueError("未能从 /agent 页面提取 window.WIZ_global_data（可能被重定向到了登录页或风控页）")
+        raise ValueError("Could not extract window.WIZ_global_data from /agent. The request may have been redirected to a sign-in or verification page.")
     decoder = json.JSONDecoder()
     obj, _ = decoder.raw_decode(html, match.end())
     if not isinstance(obj, dict):
-        raise ValueError("window.WIZ_global_data 不是合法的 JSON 对象")
+        raise ValueError("window.WIZ_global_data is not a valid JSON object")
     return obj
 
 
@@ -1674,7 +1795,7 @@ def extract_flags(wiz: dict[str, Any]) -> dict[str, Any]:
     except json.JSONDecodeError:
         return {}
     flags = parsed.get("flags", {}) if isinstance(parsed, dict) else {}
-    return {fid: flags.get(fid, "(未下发)") for fid in FLAG_LABELS}
+    return {fid: flags.get(fid, "(not provided)") for fid in FLAG_LABELS}
 
 
 def strip_xssi_prefix(text: str) -> str:
@@ -1917,7 +2038,7 @@ def format_model_display(
             return name
     if mode_cat_enum and mode_cat_enum != "MODE_CATEGORY_UNSPECIFIED":
         return f"{mode_cat_enum} ({short_cat})" if short_cat else mode_cat_enum
-    return mode_id or "(自动)"
+    return mode_id or "(automatic)"
 
 
 def resolve_model_spec(
@@ -2079,11 +2200,11 @@ def resolve_model_spec(
         for m in avail
         if isinstance(m, dict) and model_display_name_from_record(m)
     ]
-    hint_suffix = f"；当前账号实时模型: {', '.join(avail_hints)}" if avail_hints else ""
+    hint_suffix = f"; models available to this account: {', '.join(avail_hints)}" if avail_hints else ""
     supported = ", ".join(MODE_CATEGORY_SPECS.keys())
     raise ValueError(
-        f"未知的模型标识 '{raw}'。支持类别别名: {supported}{hint_suffix}"
-        "；或传入 16 位十六进制 modeId（可用 `agx models` 查看详情）。"
+        f"Unknown model identifier '{raw}'. Supported aliases: {supported}{hint_suffix}."
+        " You can also pass a 16-digit hexadecimal modeId. Run `agx models` for details."
     )
 
 
@@ -2102,8 +2223,8 @@ def resolve_effort_spec(effort_input: str) -> tuple[str, int]:
         return upper_key, EFFORT_ENUM_TO_INT[upper_key]
 
     raise ValueError(
-        f"未知的 effort 档位 '{raw}'。支持: auto / low(standard) / medium / "
-        "high(extended) / max(xhigh, deep-think) 或 THINKING_LEVEL_*。"
+        f"Unknown effort level '{raw}'. Supported values: auto / low (standard) / medium / "
+        "high (extended) / max (xhigh, deep-think) or THINKING_LEVEL_*."
     )
 
 
@@ -2114,14 +2235,16 @@ def perform_sync(
     authuser_override: str | None = None,
     palette: AnsiPalette | None = None,
     quiet: bool = False,
+    *,
+    persist: bool = True,
 ) -> dict[str, Any]:
     """抓取 /agent 页面、GraphQL XSRF 与可用模型列表，并写入本地配置缓存。"""
     pal = palette or AnsiPalette("auto")
     cookie_str = load_cookie(cookie_file)
     if not cookie_str and not allow_unauth:
         raise RuntimeError(
-            "未检测到 Cookie。请运行 `agx login` 按提示复制浏览器请求，"
-            "或添加 --allow-unauth 进行无登录态探活。"
+            "No Cookie found. Run `agx login` and follow the prompts to copy a browser request, "
+            "or pass --allow-unauth to check connectivity without signing in."
         )
 
     cookies = cookie_to_dict(cookie_str)
@@ -2159,7 +2282,7 @@ def perform_sync(
     for idx_p, cand_path in enumerate(candidate_paths):
         page_url = build_agent_page_url(target_authuser, cand_path)
         if not quiet:
-            print(pal.meta(f"[1/3] 正在抓取页面配置 ({page_url})..."), flush=True)
+            print(pal.meta("[1/3] Fetching page configuration..."), flush=True)
         page_status, eff_u, raw_html = run_curl_request(
             url=page_url,
             method="GET",
@@ -2169,17 +2292,15 @@ def perform_sync(
             with_meta=True,
         )
         if eff_u:
-            eff_host = urllib.parse.urlparse(eff_u).netloc.lower()
-            expected_host = urllib.parse.urlparse(_get_origin()).netloc.lower()
-            if eff_host and eff_host not in (expected_host, "gemini.google.com"):
+            if _redirect_origin(eff_u) != _redirect_origin(page_url):
                 raise RuntimeError(
-                    f"请求 {page_url} 被重定向至 {eff_host}（通常是 Cookie 已失效、需要重新登录或触发 Google 校验页），"
-                    "请在浏览器重新确认已登录 https://gemini.google.com 后再运行 `agx login`。"
+                    "Unexpected redirect. The Cookie may have expired or Google may require verification. "
+                    "Confirm that you are signed in at https://gemini.google.com and run `agx login` again."
                 )
         if page_status and page_status not in ("200", "302"):
             if idx_p + 1 < len(candidate_paths) and page_status in ("403", "404"):
                 continue
-            raise RuntimeError(f"请求 {page_url} 返回异常 HTTP {page_status}")
+            raise RuntimeError(f"Page request returned unexpected HTTP status {page_status}")
         try:
             wiz = parse_wiz_global_data(raw_html)
             html = raw_html
@@ -2200,7 +2321,7 @@ def perform_sync(
     rpc_prefix = normalize_rpc_prefix(cfg_rpc_prefix or str(wiz.get("eptZe") or wiz.get("Im6cmf") or DEFAULT_RPC_PREFIX))
 
     if not quiet:
-        print(pal.meta(f"[2/3] 正在获取 GraphQL XSRF 令牌 ({rpc_prefix}/graphql/xsrfToken)..."), flush=True)
+        print(pal.meta("[2/3] Fetching GraphQL XSRF token..."), flush=True)
     _, graphql_xsrf = fetch_graphql_xsrf(cookie_str=cookie_str, rpc_prefix=rpc_prefix, timeout=20)
 
     snlm0e = str(wiz.get("SNlM0e", "") or "")
@@ -2226,7 +2347,7 @@ def perform_sync(
     eff_page_path = "/app" if not agent_supported else chosen_page_path
 
     if not quiet:
-        print(pal.meta("[3/3] 正在拉取当前账号实时可用模型 (otAQ7b)..."), flush=True)
+        print(pal.meta("[3/3] Fetching models available to this account (otAQ7b)..."), flush=True)
     available_models = fetch_available_models(
         cookie_str=cookie_str,
         bl=bl,
@@ -2259,15 +2380,16 @@ def perform_sync(
     }
     if detected_gql_sig:
         state["gql_sub_signature"] = detected_gql_sig
-    with _state_flock():
-        latest_prev = load_state() or prev
-        for keep_key in ("last_conversation", "defaults", "cookie_source"):
-            if keep_key in latest_prev:
-                state[keep_key] = latest_prev[keep_key]
-        save_state(state)
-        save_env_file(state)
+    if persist:
+        with _state_flock():
+            latest_prev = load_state() or prev
+            for keep_key in ("last_conversation", "defaults", "cookie_source"):
+                if keep_key in latest_prev:
+                    state[keep_key] = latest_prev[keep_key]
+            save_state(state)
+            save_env_file(state)
     if not quiet:
-        print_sync_report(state, show_secrets=show_secrets, palette=pal)
+        print_sync_report(state, show_secrets=show_secrets, palette=pal, persisted=persist)
     return state
 
 
@@ -2275,6 +2397,7 @@ def print_sync_report(
     state: dict[str, Any],
     show_secrets: bool = False,
     palette: AnsiPalette | None = None,
+    persisted: bool = True,
 ) -> None:
     """打印简体中文登录后配置状态与通道就绪报告。"""
     pal = palette or AnsiPalette("auto")
@@ -2290,42 +2413,42 @@ def print_sync_report(
     except ValueError:
         default_model_label = defaults["model"]
 
-    print(pal.header("agx 登录配置同步报告"))
-    print(f"同步时间: {pal.meta(str(state.get('synced_at', '')))}")
-    status_badge = pal.ok("已登录") if logged_in else pal.warn("未登录 (仅探活模式)")
-    print(f"登录状态: {status_badge}")
+    print(pal.header("agx Login Sync Report"))
+    print(f"Synced at: {pal.meta(str(state.get('synced_at', '')))}")
+    status_badge = pal.ok("Signed in") if logged_in else pal.warn("Signed out (connectivity check only)")
+    print(f"Login status: {status_badge}")
     if state.get("email") or state.get("gaia_id"):
         print(
-            f"账号标识: email={mask_secret(state.get('email', ''), show_secrets)} | "
+            f"Account: email={mask_secret(state.get('email', ''), show_secrets)} | "
             f"gaia_id={mask_secret(state.get('gaia_id', ''), show_secrets)} | "
-            f"authuser={state.get('authuser', '0')}"
+            f"authuser={mask_secret(state.get('authuser', '0'), show_secrets)}"
         )
 
     print("")
-    print(pal.header("Cookie 检查"))
-    print(f"已解析键值数量: {health.get('total_keys', 0)}")
+    print(pal.header("Cookie Check"))
+    print(f"Parsed Cookie keys: {health.get('total_keys', 0)}")
     print(
-        f"核心会话 Cookie: {pal.ok('完整') if health.get('core_ok') else pal.warn('缺失: ' + ', '.join(health.get('missing_core', [])))}"
+        f"Core session cookies: {pal.ok('Complete') if health.get('core_ok') else pal.warn('Missing: ' + ', '.join(health.get('missing_core', [])))}"
     )
     print(
-        f"WebChannel 签名 Cookie: "
-        f"{pal.ok('可用 (SAPISIDHASH 来源: ' + health.get('sapisidhash_source', '') + ')') if health.get('signing_ok') else pal.warn('缺失: ' + ', '.join(health.get('missing_signing', [])))}"
+        f"WebChannel signing cookies: "
+        f"{pal.ok('Available (SAPISIDHASH source: ' + health.get('sapisidhash_source', '') + ')') if health.get('signing_ok') else pal.warn('Missing: ' + ', '.join(health.get('missing_signing', [])))}"
     )
 
     print("")
-    print(pal.header("当前默认对话配置 (可用 `agx use` 修改)"))
+    print(pal.header("Default Chat Configuration (change with `agx use`)"))
     print(
-        f"模型={pal.model(default_model_label)} | input={defaults['model']} | "
-        f"mode_id={defaults['mode_id'] or '(自动)'} | "
+        f"model={pal.model(default_model_label)} | input={defaults['model']} | "
+        f"mode_id={defaults['mode_id'] or '(automatic)'} | "
         f"effort={defaults['effort']} | mode={defaults['mode']} | feature={defaults['feature_mode']}"
     )
 
     print("")
-    print(pal.header("核心动态参数"))
-    print(f"bl (cfb2h): {state.get('bl', '')}")
-    print(f"f.sid (FdrFJe): {state.get('f_sid', '')}")
-    print(f"rpc_prefix: {state.get('rpc_prefix', DEFAULT_RPC_PREFIX)}")
-    print(f"pa_host (GK6dn): {state.get('pa_host', '')}")
+    print(pal.header("Core Dynamic Parameters"))
+    print(f"bl (cfb2h): {mask_secret(state.get('bl', ''), show_secrets)}")
+    print(f"f.sid (FdrFJe): {mask_secret(state.get('f_sid', ''), show_secrets)}")
+    print(f"rpc_prefix: {mask_secret(state.get('rpc_prefix', DEFAULT_RPC_PREFIX), show_secrets)}")
+    print(f"pa_host (GK6dn): {mask_secret(state.get('pa_host', ''), show_secrets)}")
     print(f"api_key (d2zJAe): {mask_secret(state.get('api_key', ''), show_secrets)}")
     print(f"X-Framework-XSRF-Token: {mask_secret(state.get('graphql_xsrf', ''), show_secrets)}")
     print(f"at (SNlM0e): {mask_secret(state.get('snlm0e', ''), show_secrets)}")
@@ -2335,14 +2458,14 @@ def print_sync_report(
     plan_b_ready = bool(health.get("signing_ok")) and bool(state.get("api_key")) and logged_in
     ctrl_ready = bool(state.get("snlm0e")) and bool(state.get("f_sid"))
     print("")
-    print(pal.header("通道就绪状态"))
-    print(f"方案 A (BG3 HTTP executeSubscription): {pal.ok('就绪') if plan_a_ready else pal.warn('需有效登录 Cookie 与 XSRF')}")
-    print(f"方案 B (BG3 WebChannel /v1/executeGraphqlStream): {pal.ok('就绪') if plan_b_ready else pal.warn('需有效登录 Cookie 与 SAPISIDHASH')}")
-    print(f"控制面 (batchexecute MaZiqc): {pal.ok('就绪') if ctrl_ready else pal.warn('需有效登录 Cookie 与 SNlM0e')}")
+    print(pal.header("Transport Readiness"))
+    print(f"Plan A (BG3 HTTP executeSubscription): {pal.ok('Ready') if plan_a_ready else pal.warn('Requires valid login cookies and XSRF')}")
+    print(f"Plan B (BG3 WebChannel /v1/executeGraphqlStream): {pal.ok('Ready') if plan_b_ready else pal.warn('Requires valid login cookies and SAPISIDHASH')}")
+    print(f"Control plane (batchexecute MaZiqc): {pal.ok('Ready') if ctrl_ready else pal.warn('Requires valid login cookies and SNlM0e')}")
 
     if isinstance(models, list) and models:
         print("")
-        print(pal.header(f"当前账号实时可用模型 (otAQ7b, 共 {len(models)} 个)"))
+        print(pal.header(f"Models Available to This Account (otAQ7b, {len(models)})"))
         for item in models:
             disp = model_display_name_from_record(item)
             aliases = model_short_aliases(item)
@@ -2351,15 +2474,17 @@ def print_sync_report(
             print(f"  - {pal.model(disp)} ({item.get('id', '')}{cat_tag}){pal.meta(alias_str)}")
 
     print("")
-    print(pal.header("当前账号实时灰度位 (TSDtV.flags)"))
+    print(pal.header("Account Feature Flags (TSDtV.flags)"))
     for fid, label in FLAG_LABELS.items():
-        print(f"  {fid} ({label}): {flags.get(fid, '(未下发)')}")
+        print(f"  {fid} ({label}): {flags.get(fid, '(not provided)')}")
 
     print("")
-    print(pal.meta(f"已写入缓存: {STATE_FILE} (0600)"))
-    print(pal.meta(f"已写入环境: {ENV_FILE} (0600)"))
+    if persisted:
+        print(pal.meta(f"Wrote session cache: {STATE_FILE}"))
+        if _session_env_enabled():
+            print(pal.meta(f"Wrote environment file: {ENV_FILE}"))
     if logged_in:
-        print(pal.ok('现在可以直接对话，例如: agx chat "你好，介绍一下你能做什么"'))
+        print(pal.ok('Try `agx chat "What can you help me with?"`'))
 
 
 def build_identifiers(args: argparse.Namespace, state: dict[str, Any]) -> dict[str, str]:
@@ -2371,7 +2496,7 @@ def build_identifiers(args: argparse.Namespace, state: dict[str, Any]) -> dict[s
 
     if not conv_id:
         if args.cont:
-            print("[提示] 本地尚无上次会话记录，本次将开启新会话。", flush=True)
+            print("[Info] No previous conversation found. Starting a new conversation.", flush=True)
         return {}
     if req_id and resp_id:
         return {
@@ -2466,15 +2591,15 @@ def print_effective_chat_meta(
 ) -> None:
     """输出当前请求实际注入的真实模型名称、思考强度与通道参数。"""
     pal = palette or AnsiPalette("auto")
-    model_name = str(meta.get("model_display") or meta.get("mode_cat_enum") or "(未指定)")
+    model_name = str(meta.get("model_display") or meta.get("mode_cat_enum") or "(unspecified)")
     id_part = f" [{meta['mode_id']}]" if meta.get("mode_id") else ""
     effort_short = str(meta.get("effort_input") or "auto")
     effort_enum = str(meta.get("thinking_enum") or "THINKING_LEVEL_UNSPECIFIED")
     effort_desc = f"{effort_short} ({effort_enum.removeprefix('THINKING_LEVEL_')})"
     print(
-        f"{pal.meta('生效配置:')} 模型={pal.model(model_name)}{pal.meta(id_part)} "
+        f"{pal.meta('Effective configuration:')} model={pal.model(model_name)}{pal.meta(id_part)} "
         f"{pal.meta('|')} effort={effort_desc} "
-        f"{pal.meta('|')} 通道={transport_mode} "
+        f"{pal.meta('|')} transport={transport_mode} "
         f"{pal.meta('|')} Agent={meta['feature_enum']}",
         flush=True,
     )
@@ -2487,6 +2612,7 @@ class GraphQLArrayStreamParser:
         self.started = False
         self.done = False
         self.prefix = ""
+        self.scanner = _native.FrameScanner() if _native else None
         self.item_chars: list[str] = []
         self.depth = 0
         self.in_string = False
@@ -2511,6 +2637,17 @@ class GraphQLArrayStreamParser:
             self.started = True
 
         emitted: list[dict[str, Any]] = []
+        if self.scanner is not None:
+            for frame in self.scanner.push(data):
+                try:
+                    parsed = json.loads(frame)
+                except json.JSONDecodeError:
+                    continue
+                if isinstance(parsed, dict):
+                    emitted.append(parsed)
+            self.done = self.scanner.done
+            return emitted
+
         for ch in data:
             if self.done:
                 break
@@ -2887,6 +3024,8 @@ def estimate_gemini_tokens(text: str) -> int:
     """零依赖估算 Gemini SentencePiece 256k 词表下的 Token 数量（兼顾中英日韩、代码与数学符号）。"""
     if not text:
         return 0
+    if _native:
+        return _native.estimate_gemini_tokens(text)
     total = 0.0
     for m in _TOKEN_SCAN_RE.finditer(text):
         tok = m.group(0)
@@ -3054,20 +3193,20 @@ def format_telemetry_badges(tel: dict[str, Any] | None) -> list[str]:
     out_tok = int(tel.get("output_tokens_est") or 0)
     if out_tok <= 0:
         return []
-    badges: list[str] = [f"出 {format_token_count_short(out_tok)} tok"]
+    badges: list[str] = [f"Output {format_token_count_short(out_tok)} tok"]
     dec_tps = float(tel.get("decode_tokens_per_sec") or 0.0)
     peak_tps = float(tel.get("peak_tokens_per_sec") or 0.0)
     e2e_tps = float(tel.get("e2e_tokens_per_sec") or 0.0)
     ttft_s = tel.get("ttft_seconds")
     if dec_tps > 0:
         if peak_tps > dec_tps * 1.08:
-            badges.append(f"解码 {dec_tps:.1f} t/s (峰值 {peak_tps:.0f})")
+            badges.append(f"Decode {dec_tps:.1f} t/s (peak {peak_tps:.0f})")
         else:
-            badges.append(f"解码 {dec_tps:.1f} t/s")
+            badges.append(f"Decode {dec_tps:.1f} t/s")
     if e2e_tps > 0:
-        badges.append(f"端到端 {e2e_tps:.1f} t/s")
+        badges.append(f"End-to-end {e2e_tps:.1f} t/s")
     if isinstance(ttft_s, (int, float)) and float(ttft_s) >= 1.0:
-        badges.append(f"首字 {float(ttft_s):.1f}s")
+        badges.append(f"First token {float(ttft_s):.1f}s")
     return badges
 
 
@@ -3118,9 +3257,9 @@ def format_error_code(err: dict[str, Any]) -> str:
 def error_hint_for_code(code_str: str) -> str:
     """针对常见服务端错误码给出中文排障建议。"""
     if code_str in ("1061", "7", "16", "401", "403", "UNAUTHENTICATED", "PERMISSION_DENIED"):
-        return "（提示：当前未登录、Cookie 已失效或该账号无权限，请重新运行 `agx login`）"
+        return " (Run `agx login` again. The session may be signed out, the Cookie may have expired, or the account may lack access.)"
     if code_str in ("429", "8", "1030", "1037", "1087", "RESOURCE_EXHAUSTED"):
-        return "（提示：触发额度/频控限制，可稍后重试或切换 `-m fast`）"
+        return " (Quota or rate limit reached. Retry later or switch to `-m fast`.)"
     return ""
 
 
@@ -3207,6 +3346,8 @@ def summarize_graphql_items(
 
 
 def _common_prefix_len(a: str, b: str) -> int:
+    if _native:
+        return _native.common_prefix_len(a, b)
     limit = min(len(a), len(b))
     idx = 0
     while idx < limit and a[idx] == b[idx]:
@@ -3327,12 +3468,12 @@ class LiveStreamPrinter:
         glyph = self.SPINNER_FRAMES[self._spinner_idx % len(self.SPINNER_FRAMES)]
         self._spinner_idx += 1
         if self.ui_style == "interactive" and self.thinking_mode == "off":
-            tail = f" Working… ({elapsed:.1f}s · Ctrl+C 中断)"
+            tail = f" Working… ({elapsed:.1f}s · Ctrl+C to interrupt)"
         elif self._latest_thought_header:
             hdr = self._latest_thought_header[:42] + ("..." if len(self._latest_thought_header) > 42 else "")
-            tail = f" Thinking: {hdr}… ({elapsed:.1f}s · Ctrl+C 中断)"
+            tail = f" Thinking: {hdr}… ({elapsed:.1f}s · Ctrl+C to interrupt)"
         else:
-            tail = f" Thinking… ({elapsed:.1f}s · Ctrl+C 中断)"
+            tail = f" Thinking… ({elapsed:.1f}s · Ctrl+C to interrupt)"
         rendered = (self.palette.accent(glyph) + self.palette.thought(tail)) if self.palette.enabled else f"{glyph}{tail}"
         sys.stdout.write("\r\033[2K" + rendered)
         sys.stdout.flush()
@@ -3353,7 +3494,7 @@ class LiveStreamPrinter:
                 flush=True,
             )
         else:
-            print(self.palette.thought("思考过程:"), flush=True)
+            print(self.palette.thought("Thinking:"), flush=True)
 
     def _close_thought_block(self) -> None:
         self._clear_spinner()
@@ -3369,9 +3510,9 @@ class LiveStreamPrinter:
         elif self.thinking_mode == "compact":
             steps_tail = " → ".join(self._compact_thought_steps[-3:])
             if steps_tail:
-                info = f"Thought for {elapsed:.1f}s ({steps_tail} · Ctrl+O 展开思考)"
+                info = f"Thought for {elapsed:.1f}s ({steps_tail} · Ctrl+O to expand)"
             else:
-                info = f"Thought for {elapsed:.1f}s (Ctrl+O 展开思考)"
+                info = f"Thought for {elapsed:.1f}s (Ctrl+O to expand)"
             print(f"{self.palette.accent('  ∴')} {self.palette.thought(info)}", flush=True)
 
     def _write_thought_fragment(self, text: str) -> None:
@@ -3480,7 +3621,7 @@ class LiveStreamPrinter:
         for hdr in headers:
             if hdr not in self.seen_thought_headers:
                 self.seen_thought_headers.add(hdr)
-                print(self.palette.thought(f"[思考] {hdr}"), flush=True)
+                print(self.palette.thought(f"[Thinking] {hdr}"), flush=True)
 
     def _flush_deferred_as_clean(self) -> None:
         while self.deferred_lines:
@@ -3511,7 +3652,7 @@ class LiveStreamPrinter:
             else:
                 if self.started_thoughts and not self.emitted_thought_text.endswith("\n"):
                     print("", flush=True)
-                print(self.palette.header("模型输出:"), flush=True)
+                print(self.palette.header("Model output:"), flush=True)
             self.started_text = True
 
         if (
@@ -3595,7 +3736,7 @@ class LiveStreamPrinter:
                     if self.ui_style == "interactive":
                         print(self.palette.status(f"  ⚙ {st}"), flush=True)
                     else:
-                        print(self.palette.status(f"[Agent 状态] {st}"), flush=True)
+                        print(self.palette.status(f"[Agent status] {st}"), flush=True)
             self._emit_thoughts_for_frame(snap)
 
         text = snap["text"]
@@ -3671,17 +3812,17 @@ def print_summary(
 
     if http_status:
         status_out = pal.ok(http_status) if http_status == "200" else pal.error(http_status)
-        print(f"{pal.meta('HTTP 状态:')} {status_out}")
+        print(f"{pal.meta('HTTP status:')} {status_out}")
     if summary.get("phases"):
         phase_str = " -> ".join(summary["phases"])
         colored_phase = pal.error(phase_str) if summary["phases"][-1] == "FAILED" else pal.meta(phase_str)
-        print(f"{pal.meta('执行阶段:')} {colored_phase}")
+        print(f"{pal.meta('Phase:')} {colored_phase}")
 
     attr_name = summary.get("modelAttributionName", "")
     resolved_cat = summary.get("resolvedModeCategory", "")
     if attr_name or resolved_cat:
         display_actual = attr_name or format_model_display(resolved_cat, "", st_dict)
-        print(f"{pal.meta('实际响应模型:')} {pal.model(display_actual)}")
+        print(f"{pal.meta('Response model:')} {pal.model(display_actual)}")
 
     if summary.get("conversationId"):
         coord = (
@@ -3689,17 +3830,17 @@ def print_summary(
             f"requestId={summary.get('requestId') or '-'} "
             f"responseId={summary.get('responseId') or '-'}"
         )
-        print(f"{pal.meta('会话坐标:')} {pal.meta(coord)}")
+        print(f"{pal.meta('Conversation:')} {pal.meta(coord)}")
 
     if show_thoughts and summary.get("thoughts") and not already_streamed_thoughts:
-        print(pal.thought("思考摘要:"))
+        print(pal.thought("Thinking summary:"))
         for line in summary["thoughts"]:
             print(pal.thought(f"  - {line}"))
 
     seen_st = already_streamed_statuses or set()
     unseen_statuses = [s for s in summary.get("status_updates", []) if s not in seen_st]
     if not already_streamed_text and unseen_statuses:
-        print(pal.status("Agent 状态更新:"))
+        print(pal.status("Agent status updates:"))
         for line in unseen_statuses:
             print(pal.status(f"  - {line}"))
 
@@ -3707,7 +3848,7 @@ def print_summary(
     display_text = str(summary.get("display_text") if summary.get("display_text") is not None else final_text)
     render_source = final_text if markdown_mode == "raw" else display_text
     if render_source and render_source != already_streamed_text:
-        header_label = "模型输出 (最终修订):" if already_streamed_text else "模型输出:"
+        header_label = "Model output (final revision):" if already_streamed_text else "Model output:"
         print(pal.header(header_label))
         if markdown_mode == "raw":
             print(render_source)
@@ -3724,7 +3865,7 @@ def print_summary(
             pass
 
     if summary.get("errors"):
-        print(pal.error("服务端错误:"))
+        print(pal.error("Server error:"))
         for err in summary["errors"]:
             code_str = format_error_code(err)
             msg = err.get("message") or json.dumps(err, ensure_ascii=False)
@@ -3750,7 +3891,7 @@ def _print_server_errors(errors: list[dict[str, Any]], pal: AnsiPalette) -> None
     """统一打印服务端 GraphQL / BardErrorInfo 错误及排障建议。"""
     if not errors:
         return
-    print(pal.error("服务端错误:"))
+    print(pal.error("Server error:"))
     for err in errors:
         code_str = format_error_code(err)
         msg = err.get("message") or json.dumps(err, ensure_ascii=False)
@@ -3776,7 +3917,6 @@ def _finalize_chat_turn(
     channel_label: str = "http",
     http_status: str = "",
     stderr_text: str = "",
-    raw_preview: str = "",
     webchannel_sid: str = "",
     cookie_str: str = "",
 ) -> int:
@@ -3806,20 +3946,19 @@ def _finalize_chat_turn(
 
     if not interactive:
         if webchannel_sid:
-            print(pal.meta(f"WebChannel 会话已建立并关闭 (SID={mask_secret(webchannel_sid, False)})"))
+            print(pal.meta(f"WebChannel session opened and closed (SID={mask_secret(webchannel_sid, False)})"))
         if not collected_items:
             if channel_label == "http":
-                print(f"{pal.meta('HTTP 状态:')} {pal.error(http_status or '(无)')}")
+                print(f"{pal.meta('HTTP status:')} {pal.error(http_status or '(none)')}")
                 if timed_out:
-                    print(f"请求超过 {eff_to}s 超时且未收到有效 JSON 帧。", file=sys.stderr)
+                    print(f"Request timed out after {eff_to}s without a valid JSON frame.", file=sys.stderr)
                 if stderr_text:
-                    print(f"curl 诊断: {stderr_text}", file=sys.stderr)
-                if raw_preview.strip():
-                    print(f"未解析到有效 JSON 帧，原始响应片段: {raw_preview[:400]}")
+                    print(f"curl diagnostics: {stderr_text}", file=sys.stderr)
+                print("No valid JSON frame received.")
             else:
                 if timed_out:
-                    print(f"WebChannel 请求超过 {eff_to}s 超时且未收到事件载荷。", file=sys.stderr)
-                print(f"未捕获到事件载荷，原始下行片段: {raw_preview[:400]}")
+                    print(f"WebChannel timed out after {eff_to}s without an event payload.", file=sys.stderr)
+                print("No event payload received.")
             if result_out is not None:
                 result_out.update({"summary": {}, "meta": meta, "elapsed": elapsed, "failed": True})
             return 1
@@ -3842,29 +3981,25 @@ def _finalize_chat_turn(
         )
         tel_badges = format_telemetry_badges(tel)
         if tel_badges:
-            print(f"{pal.meta('生成遥测:')} {pal.model(' · '.join(tel_badges))} {pal.meta(f'· 总 {elapsed:.1f}s')}")
+            print(f"{pal.meta('Generation metrics:')} {pal.model(' · '.join(tel_badges))} {pal.meta(f'· total {elapsed:.1f}s')}")
         failed = timed_out or summary_is_failure(summary, http_status=http_status)
         if result_out is not None:
             result_out.update({"summary": summary, "meta": meta, "elapsed": elapsed, "failed": failed, "telemetry": tel})
         if timed_out:
-            label = "流式连接" if channel_label == "http" else "WebChannel 流式连接"
-            print(f"警告: {label}达到 {eff_to}s 超时限制，上方为已捕获的部分结果。", file=sys.stderr)
+            label = "Stream" if channel_label == "http" else "WebChannel stream"
+            print(f"Warning: {label} timed out after {eff_to}s. Partial results are shown above.", file=sys.stderr)
             return 1
         return 1 if failed else 0
 
     if not collected_items:
         if channel_label == "http":
-            print(f"{pal.error('请求未返回有效 JSON 帧')} (HTTP {http_status or '无'})")
+            print(f"{pal.error('No valid JSON frames received')} (HTTP {http_status or 'unavailable'})")
             if stderr_text:
-                print(pal.warn(f"  curl 诊断: {stderr_text}"))
-            if raw_preview.strip():
-                print(pal.meta(f"  响应片段: {raw_preview[:240]}"))
+                print(pal.warn(f"  curl diagnostics: {stderr_text}"))
         else:
-            print(pal.error("WebChannel 未捕获到有效事件载荷"))
-            if raw_preview.strip():
-                print(pal.meta(f"  下行片段: {raw_preview[:240]}"))
+            print(pal.error("No valid WebChannel event payload received"))
         if timed_out:
-            print(pal.warn(f"  ⚠ 请求超过 {eff_to}s 超时"))
+            print(pal.warn(f"  ⚠ Request timed out after {eff_to}s"))
         foot = f"{meta['model_display']} · {meta.get('effort_input') or 'auto'} · {elapsed:.1f}s"
         print(f"  {pal.error('✗')} {pal.meta(foot)}\n")
         if result_out is not None:
@@ -3885,7 +4020,7 @@ def _finalize_chat_turn(
             print(pal.rail(f"  └─ Thought for {elapsed:.1f}s"))
             print("")
         elif thinking_mode == "compact":
-            print(f"{pal.accent('  ∴')} {pal.thought(f'Thought for {elapsed:.1f}s (Ctrl+O 展开思考)')}")
+            print(f"{pal.accent('  ∴')} {pal.thought(f'Thought for {elapsed:.1f}s (Ctrl+O to expand)')}")
             print("")
 
     seen_st = live_printer.seen_statuses
@@ -3899,7 +4034,7 @@ def _finalize_chat_turn(
     render_source = final_text if markdown_mode == "raw" else display_text
     if render_source and render_source != live_printer.emitted_text:
         if live_printer.emitted_text:
-            print(f"{pal.accent('✦')} {pal.model(meta['model_display'] + ' (最终修订)')}")
+            print(f"{pal.accent('✦')} {pal.model(meta['model_display'] + ' (final revision)')}")
         else:
             print(f"{pal.accent('✦')} {pal.model(meta['model_display'])}")
         if markdown_mode == "raw":
@@ -3928,7 +4063,7 @@ def _finalize_chat_turn(
     mark = pal.error("✗") if failed else pal.ok("✓")
     print(f"  {mark} {pal.meta(' · '.join(foot_parts))}")
     if timed_out:
-        print(pal.warn(f"  ⚠ 流式连接达到 {eff_to}s 超时限制，上方为已捕获的部分结果"), flush=True)
+        print(pal.warn(f"  ⚠ Stream timed out after {eff_to}s. Partial results are shown above."), flush=True)
     print("")
 
     if result_out is not None:
@@ -3987,10 +4122,23 @@ def _handle_turn_interrupt(
 ) -> int:
     """统一处理流式对话期间的 Ctrl+C 中断（保持会话上下文不丢失）。"""
     live_printer.finish()
-    print(f"\n{pal.warn('⊘ 已中断当前生成（会话上下文保留，可继续提问）')}\n", flush=True)
+    print(f"\n{pal.warn('⊘ Generation interrupted. You can continue this conversation.')}\n", flush=True)
     if result_out is not None:
         result_out["interrupted"] = True
     return 130
+
+
+def _finish_curl(proc: subprocess.Popen[bytes]) -> str:
+    """Stop an unfinished stream and report only its exit code."""
+    with proc:
+        if proc.poll() is None:
+            proc.terminate()
+            try:
+                proc.wait(timeout=2)
+            except subprocess.TimeoutExpired:
+                proc.kill()
+                proc.wait(timeout=2)
+        return f"curl exit code {proc.returncode}" if proc.returncode else ""
 
 
 def _stream_http_subscription(
@@ -4008,29 +4156,18 @@ def _stream_http_subscription(
     conn_to = min(_get_effective_connect_timeout(), idle_timeout)
     with tempfile.TemporaryDirectory(prefix="agx_sub_") as tmpdir:
         os.chmod(tmpdir, 0o700)
-        tdir = Path(tmpdir)
-        body_path = _write_temp_secret_bytes(tdir, "body.json", body.encode("utf-8"))
         cfg_text = _build_curl_config(
             url=url,
             method="POST",
             headers=headers,
-            body_file=str(body_path),
+            body_text=body,
             connect_timeout=conn_to,
             max_time=curl_max_time,
             write_out=f"{marker}%{{http_code}}",
         )
-        cfg_path = _write_temp_secret_bytes(tdir, "curl.cfg", cfg_text.encode("utf-8"))
-
-        proc = subprocess.Popen(
-            ["curl", "-sS", "-N", "-K", str(cfg_path)],
-            stdout=subprocess.PIPE,
-            stderr=subprocess.PIPE,
-            bufsize=0,
-        )
+        proc = _start_curl_stream(cfg_text)
         assert proc.stdout is not None
-        fd = proc.stdout.fileno()
-        sel = selectors.DefaultSelector()
-        sel.register(fd, selectors.EVENT_READ)
+        reader = agx_platform.PipeReader(proc.stdout.fileno())
         decoder = codecs.getincrementaldecoder("utf-8")(errors="replace")
         parser = GraphQLArrayStreamParser()
         raw_chunks: list[str] = []
@@ -4048,12 +4185,11 @@ def _stream_http_subscription(
                     break
                 live_printer.on_tick()
                 sel_timeout = min(0.12 if live_printer.spinner_enabled else 0.5, rem)
-                events = sel.select(timeout=sel_timeout)
-                if not events:
+                chunk = reader.read(sel_timeout)
+                if chunk is None:
                     if proc.poll() is not None:
                         break
                     continue
-                chunk = os.read(fd, 65536)
                 if not chunk:
                     break
                 idle_deadline = time.monotonic() + idle_timeout
@@ -4078,16 +4214,8 @@ def _stream_http_subscription(
         except KeyboardInterrupt:
             interrupted = True
         finally:
-            sel.close()
-            if proc.poll() is None:
-                proc.terminate()
-                try:
-                    proc.wait(timeout=2)
-                except subprocess.TimeoutExpired:
-                    proc.kill()
-                    proc.wait(timeout=2)
-
-        stderr_text = proc.stderr.read().decode("utf-8", errors="replace").strip() if proc.stderr else ""
+            reader.close()
+            stderr_text = _finish_curl(proc)
         if proc.returncode == 28 and not interrupted and not saw_terminal:
             timed_out = True
 
@@ -4166,7 +4294,7 @@ def chat_http_mode(
     if not interactive:
         print_effective_chat_meta("http", meta, palette=pal)
     if args.print_curl:
-        print(pal.meta("可复现 curl 命令（敏感值已占位）:"))
+        print(pal.meta("Reproducible curl command (sensitive values replaced):"))
         print(format_safe_http_curl(gql_sub_url, body, ext_525001261))
         print("")
 
@@ -4199,7 +4327,7 @@ def chat_http_mode(
 
     # 对齐 bg3_mountIsland.js Vl()：HTTP 400 XSRF 过期时自动静默刷新一次并重发
     if _is_xsrf_400_error(http_status, body_text) and cookie_str:
-        print(pal.warn("[提示] 检测到 XSRF 令牌已过期，正在自动刷新并重试一次..."), flush=True)
+        print(pal.warn("[Info] The XSRF token expired. Refreshing it and retrying once..."), flush=True)
         try:
             _, new_xsrf = fetch_graphql_xsrf(cookie_str=cookie_str, rpc_prefix=rpc_prefix, timeout=20)
         except KeyboardInterrupt:
@@ -4225,7 +4353,7 @@ def chat_http_mode(
     live_printer.finish()
 
     if args.raw:
-        print(f"HTTP 状态: {http_status}")
+        print(f"HTTP status: {http_status}")
         print(body_text)
         return 0 if http_status == "200" and not timed_out else 1
 
@@ -4246,7 +4374,6 @@ def chat_http_mode(
         channel_label="http",
         http_status=http_status,
         stderr_text=stderr_text,
-        raw_preview=body_text,
         cookie_str=cookie_str,
     )
 
@@ -4393,7 +4520,7 @@ def chat_webchannel_mode(
     )
 
     if args.print_curl:
-        print("方案 B 握手 URL 模板（含 $httpHeaders，已含签名与 4 个 -bin 头）:")
+        print("Plan B handshake URL template ($httpHeaders includes the signature and four -bin headers):")
         print(
             f'curl -sS -i -X POST "{endpoint}?VER=8&RID={base_rid}&CVER=22&X-HTTP-Session-Id=gsessionid&%24httpHeaders=..." '
             '--data "count=0"'
@@ -4486,7 +4613,7 @@ def chat_webchannel_mode(
         sid_match = re.search(r'"c","([^"]+)"', handshake)
         if not gsid_match or not sid_match:
             live_printer.finish()
-            print(f"WebChannel 握手失败，响应摘要:\n{handshake[:500]}", file=sys.stderr)
+            print("WebChannel handshake failed.", file=sys.stderr)
             if result_out is not None:
                 result_out["failed"] = True
             return 1
@@ -4511,14 +4638,8 @@ def chat_webchannel_mode(
                 connect_timeout=min(_get_effective_connect_timeout(), wc_idle_to),
                 max_time=max(wc_idle_to * 4, MAX_STREAM_WALL_TIME),
             )
-            back_cfg_path = _write_temp_secret_bytes(Path(tmpdir), "back.cfg", back_cfg.encode("utf-8"))
-            proc = subprocess.Popen(
-                ["curl", "-sS", "-N", "-K", str(back_cfg_path)],
-                stdout=subprocess.PIPE,
-                stderr=subprocess.PIPE,
-                bufsize=0,
-            )
-            selector: selectors.BaseSelector | None = None
+            proc = _start_curl_stream(back_cfg)
+            reader: agx_platform.PipeReader | None = None
             try:
                 if interactive:
                     live_printer.on_tick()
@@ -4535,7 +4656,7 @@ def chat_webchannel_mode(
                 )
                 if interactive:
                     live_printer.on_tick()
-                fwd_status, _, fwd_body = run_curl_request(
+                fwd_status, _, _ = run_curl_request(
                     url=forward_url,
                     method="POST",
                     headers=form_headers,
@@ -4546,7 +4667,7 @@ def chat_webchannel_mode(
                 if fwd_status and fwd_status != "200":
                     live_printer.finish()
                     print(
-                        f"WebChannel 上行消息发送失败 (HTTP {fwd_status}): {fwd_body[:300]}",
+                        f"WebChannel upstream send failed (HTTP {fwd_status})",
                         file=sys.stderr,
                     )
                     if result_out is not None:
@@ -4554,9 +4675,7 @@ def chat_webchannel_mode(
                     return 1
 
                 assert proc.stdout is not None
-                fd = proc.stdout.fileno()
-                selector = selectors.DefaultSelector()
-                selector.register(fd, selectors.EVENT_READ)
+                reader = agx_platform.PipeReader(proc.stdout.fileno())
                 deadline = time.monotonic() + wc_idle_to
 
                 while True:
@@ -4567,13 +4686,12 @@ def chat_webchannel_mode(
                         break
                     live_printer.on_tick()
                     sel_timeout = max(0.05, min(0.12 if live_printer.spinner_enabled else 0.5, rem))
-                    events = selector.select(timeout=sel_timeout)
-                    if not events:
+                    chunk = reader.read(sel_timeout)
+                    if chunk is None:
                         if saw_terminal or proc.poll() is not None:
                             break
                         continue
 
-                    chunk = os.read(fd, 65536)
                     if not chunk:
                         break
                     if not saw_terminal:
@@ -4595,8 +4713,8 @@ def chat_webchannel_mode(
                     rem_frames, buf = parse_webchannel_frames(buf)
                     _consume_frames(rem_frames)
             finally:
-                if selector is not None:
-                    selector.close()
+                if reader is not None:
+                    reader.close()
                 term_url = (
                     f"{endpoint}?gsessionid={gsid_q}&VER=8&SID={sid_q}"
                     f"&RID={base_rid + 2}&AID={last_aid}&TYPE=terminate&%24httpHeaders={encoded_auth_hdrs}&t=1{authuser_qs}"
@@ -4611,13 +4729,7 @@ def chat_webchannel_mode(
                     )
                 except Exception:
                     pass
-                if proc.poll() is None:
-                    proc.terminate()
-                    try:
-                        proc.wait(timeout=2)
-                    except subprocess.TimeoutExpired:
-                        proc.kill()
-                        proc.wait(timeout=2)
+                _finish_curl(proc)
                 if proc.returncode == 28 and not saw_terminal:
                     timed_out = True
     except KeyboardInterrupt:
@@ -4647,7 +4759,6 @@ def chat_webchannel_mode(
         timed_out=timed_out,
         turn_t0=turn_t0,
         channel_label="webchannel",
-        raw_preview="".join(raw_chunks),
         webchannel_sid=sid,
         cookie_str=cookie_str,
     )
@@ -4712,29 +4823,18 @@ def _stream_http_raw_callback(
     conn_to = min(_get_effective_connect_timeout(), idle_timeout)
     with tempfile.TemporaryDirectory(prefix="agx_stream_") as tmpdir:
         os.chmod(tmpdir, 0o700)
-        tdir = Path(tmpdir)
-        body_path = _write_temp_secret_bytes(tdir, "body.json", body.encode("utf-8"))
         cfg_text = _build_curl_config(
             url=url,
             method="POST",
             headers=headers,
-            body_file=str(body_path),
+            body_text=body,
             connect_timeout=conn_to,
             max_time=curl_max_time,
             write_out=f"{marker}%{{http_code}}",
         )
-        cfg_path = _write_temp_secret_bytes(tdir, "curl.cfg", cfg_text.encode("utf-8"))
-
-        proc = subprocess.Popen(
-            ["curl", "-sS", "-N", "-K", str(cfg_path)],
-            stdout=subprocess.PIPE,
-            stderr=subprocess.PIPE,
-            bufsize=0,
-        )
+        proc = _start_curl_stream(cfg_text)
         assert proc.stdout is not None
-        fd = proc.stdout.fileno()
-        sel = selectors.DefaultSelector()
-        sel.register(fd, selectors.EVENT_READ)
+        reader = agx_platform.PipeReader(proc.stdout.fileno())
         decoder = codecs.getincrementaldecoder("utf-8")(errors="replace")
         parser = GraphQLArrayStreamParser()
         raw_chunks: list[str] = []
@@ -4754,12 +4854,11 @@ def _stream_http_raw_callback(
                     timed_out = True
                     break
                 sel_timeout = min(0.08, rem)
-                events = sel.select(timeout=sel_timeout)
-                if not events:
+                chunk = reader.read(sel_timeout)
+                if chunk is None:
                     if proc.poll() is not None:
                         break
                     continue
-                chunk = os.read(fd, 65536)
                 if not chunk:
                     break
                 idle_deadline = time.monotonic() + idle_timeout
@@ -4789,16 +4888,8 @@ def _stream_http_raw_callback(
                         if on_frame is not None and not _is_xsrf_400_frame(it):
                             on_frame(snap, it)
         finally:
-            sel.close()
-            if proc.poll() is None:
-                proc.terminate()
-                try:
-                    proc.wait(timeout=2)
-                except subprocess.TimeoutExpired:
-                    proc.kill()
-                    proc.wait(timeout=2)
-
-        stderr_text = proc.stderr.read().decode("utf-8", errors="replace").strip() if proc.stderr else ""
+            reader.close()
+            stderr_text = _finish_curl(proc)
         if proc.returncode == 28 and not cancelled and not saw_terminal:
             timed_out = True
 
@@ -5037,7 +5128,7 @@ def stream_gemini_turn(
             "timed_out": timed_out,
             "cancelled": cancelled,
             "stderr_text": stderr_text,
-            "raw_preview": body_text[:600],
+            "raw_preview": "",
             "channel": "http",
         }
 
@@ -5131,7 +5222,6 @@ def stream_gemini_turn(
     form_headers = base_headers + ["Content-Type: application/x-www-form-urlencoded"]
 
     collected_items: list[dict[str, Any]] = []
-    raw_chunks: list[str] = []
     saw_terminal = False
     timed_out = False
     cancelled = False
@@ -5205,8 +5295,8 @@ def stream_gemini_turn(
             "elapsed": max(0.0, time.monotonic() - turn_t0),
             "timed_out": False,
             "cancelled": False,
-            "stderr_text": f"WebChannel 握手网络异常: {exc}",
-            "raw_preview": str(exc)[:600],
+            "stderr_text": f"WebChannel handshake network error: {exc}",
+            "raw_preview": "",
             "channel": "webchannel",
         }
     gsid_match = re.search(r"^x-http-session-id:\s*([^\r\n]+)", handshake, re.I | re.M)
@@ -5224,8 +5314,8 @@ def stream_gemini_turn(
             "elapsed": max(0.0, time.monotonic() - turn_t0),
             "timed_out": False,
             "cancelled": False,
-            "stderr_text": f"WebChannel 握手失败: {handshake[:300]}",
-            "raw_preview": handshake[:600],
+            "stderr_text": "WebChannel handshake failed.",
+            "raw_preview": "",
             "channel": "webchannel",
         }
 
@@ -5248,14 +5338,8 @@ def stream_gemini_turn(
             connect_timeout=min(_get_effective_connect_timeout(), wc_idle_to),
             max_time=max(wc_idle_to * 4, MAX_STREAM_WALL_TIME),
         )
-        back_cfg_path = _write_temp_secret_bytes(Path(tmpdir), "back.cfg", back_cfg.encode("utf-8"))
-        proc = subprocess.Popen(
-            ["curl", "-sS", "-N", "-K", str(back_cfg_path)],
-            stdout=subprocess.PIPE,
-            stderr=subprocess.PIPE,
-            bufsize=0,
-        )
-        selector: selectors.BaseSelector | None = None
+        proc = _start_curl_stream(back_cfg)
+        reader: agx_platform.PipeReader | None = None
         try:
             if cancel_event is not None:
                 cancel_event.wait(0.15)
@@ -5274,7 +5358,7 @@ def stream_gemini_turn(
                     f"&req1___data__={urllib.parse.quote(req1, safe='')}"
                 )
                 try:
-                    fwd_status, _, fwd_body = run_curl_request(
+                    fwd_status, _, _ = run_curl_request(
                         url=forward_url,
                         method="POST",
                         headers=form_headers,
@@ -5291,8 +5375,8 @@ def stream_gemini_turn(
                         "elapsed": max(0.0, time.monotonic() - turn_t0),
                         "timed_out": False,
                         "cancelled": False,
-                        "stderr_text": f"WebChannel 上行发送异常: {exc}",
-                        "raw_preview": str(exc)[:600],
+                        "stderr_text": f"WebChannel upstream send error: {exc}",
+                        "raw_preview": "",
                         "channel": "webchannel",
                     }
                 if fwd_status and fwd_status != "200":
@@ -5304,15 +5388,13 @@ def stream_gemini_turn(
                         "elapsed": max(0.0, time.monotonic() - turn_t0),
                         "timed_out": False,
                         "cancelled": False,
-                        "stderr_text": f"WebChannel 上行发送失败 (HTTP {fwd_status}): {fwd_body[:300]}",
-                        "raw_preview": fwd_body[:600],
+                        "stderr_text": f"WebChannel upstream send failed (HTTP {fwd_status})",
+                        "raw_preview": "",
                         "channel": "webchannel",
                     }
 
                 assert proc.stdout is not None
-                fd = proc.stdout.fileno()
-                selector = selectors.DefaultSelector()
-                selector.register(fd, selectors.EVENT_READ)
+                reader = agx_platform.PipeReader(proc.stdout.fileno())
                 deadline = time.monotonic() + wc_idle_to
 
                 while True:
@@ -5324,18 +5406,16 @@ def stream_gemini_turn(
                         if not saw_terminal:
                             timed_out = True
                         break
-                    events = selector.select(timeout=max(0.05, min(0.08, rem)))
-                    if not events:
+                    chunk = reader.read(max(0.05, min(0.08, rem)))
+                    if chunk is None:
                         if saw_terminal or proc.poll() is not None:
                             break
                         continue
-                    chunk = os.read(fd, 65536)
                     if not chunk:
                         break
                     if not saw_terminal:
                         deadline = time.monotonic() + wc_idle_to
                     text_chunk = utf8_decoder.decode(chunk, final=False)
-                    raw_chunks.append(text_chunk)
                     buf += text_chunk
                     frames, buf = parse_webchannel_frames(buf)
                     _consume_frames(frames)
@@ -5347,14 +5427,13 @@ def stream_gemini_turn(
                 if not cancelled:
                     tail = utf8_decoder.decode(b"", final=True)
                     if tail:
-                        raw_chunks.append(tail)
                         buf += tail
                     if buf.strip():
                         rem_frames, buf = parse_webchannel_frames(buf)
                         _consume_frames(rem_frames)
         finally:
-            if selector is not None:
-                selector.close()
+            if reader is not None:
+                reader.close()
             term_url = (
                 f"{endpoint}?gsessionid={gsid_q}&VER=8&SID={sid_q}"
                 f"&RID={base_rid + 2}&AID={last_aid}&TYPE=terminate&%24httpHeaders={encoded_auth_hdrs}&t=1{authuser_qs}"
@@ -5363,15 +5442,7 @@ def stream_gemini_turn(
                 run_curl_request(url=term_url, method="POST", headers=base_headers, timeout=5, with_meta=False)
             except Exception:
                 pass
-            if proc.poll() is None:
-                proc.terminate()
-                try:
-                    proc.wait(timeout=2)
-                except subprocess.TimeoutExpired:
-                    proc.kill()
-                    proc.wait(timeout=2)
-            if proc.stderr is not None:
-                stderr_text = proc.stderr.read().decode("utf-8", errors="replace").strip()
+            stderr_text = _finish_curl(proc)
             if proc.returncode == 28 and not saw_terminal and not cancelled:
                 timed_out = True
 
@@ -5402,7 +5473,7 @@ def stream_gemini_turn(
         "timed_out": timed_out,
         "cancelled": cancelled,
         "stderr_text": stderr_text,
-        "raw_preview": "".join(raw_chunks)[:600],
+        "raw_preview": "",
         "channel": "webchannel",
     }
 
@@ -5447,31 +5518,31 @@ def diagnose_cookie_failure(raw: str) -> str:
     """针对解析失败生成无敏感值泄露的精准中文排障提示。"""
     stripped = raw.strip()
     if not stripped:
-        return "剪贴板为空，请先去浏览器 gemini.google.com 的 Network 面板右键请求选择 Copy -> Copy as cURL。"
+        return "The clipboard is empty. Open the Network panel at gemini.google.com, right-click a request, and choose Copy → Copy as cURL."
     curl_stripped = re.sub(r"^\s*[$%#>]\s+(?=curl\b)", "", stripped, flags=re.I)
     if re.search(r"^\s*curl\b", curl_stripped, re.I):
         host_match = re.search(r"(https?://[A-Za-z0-9.-]+(?::\d+)?)", curl_stripped, re.I)
-        host_desc = host_match.group(1) if host_match else "目标站点"
+        host_desc = host_match.group(1) if host_match else "the destination site"
         return (
-            f"检测到发往 {host_desc} 的 cURL 命令，但其中未包含 Cookie（`-b` 或 `-H 'cookie:'`）。"
-            "请改选发往 gemini.google.com 的主页面或接口请求再点 Copy -> Copy as cURL。"
+            f"The cURL command for {host_desc} is missing cookies (`-b` or `-H 'cookie:'`). "
+            "Choose Copy → Copy as cURL on a page or API request to gemini.google.com."
         )
     if "fetch(" in stripped:
         return (
-            "检测到浏览器 Copy as fetch 代码，Chrome 的 Copy as fetch 默认不包含 Cookie"
-            "（只有 credentials: include）。请改选 Copy -> Copy as cURL 或 Copy as fetch (Node.js)。"
+            "Chrome's Copy as fetch includes `credentials: include` but omits the cookies. "
+            "Choose Copy → Copy as cURL or Copy as fetch (Node.js)."
         )
     if re.match(r"^(?:agx|agx)\b", stripped, re.I) or (len(stripped) <= 100 and "=" not in stripped):
         preview = stripped if len(stripped) <= 60 else stripped[:57] + "..."
         return (
-            f"当前输入内容是 {preview!r}（不是 Cookie）。"
-            "这通常是因为刚复制了终端命令覆盖了剪贴板；若处于监听模式，请保持终端不要关，切回浏览器重新右键点 Copy -> Copy as cURL。"
+            f"The input is {preview!r}, and it does not contain a Cookie. "
+            "If clipboard monitoring is active, leave the terminal open and copy the request again using Copy → Copy as cURL."
         )
     line_count = len(stripped.splitlines())
     return (
-        f"未能从输入中解析出有效 Google 登录 Cookie（共 {len(stripped)} 字符 / {line_count} 行）。"
-        "请确认在已登录的 gemini.google.com 页面打开开发者工具 Network 面板，"
-        "选中发往 gemini.google.com 的请求，右键 Copy -> Copy as cURL。"
+        f"Could not find valid Google login cookies in the input ({len(stripped)} characters, {line_count} lines). "
+        "While signed in to gemini.google.com, open the Network panel in Developer Tools. "
+        "Right-click a request to gemini.google.com and choose Copy → Copy as cURL."
     )
 
 
@@ -5487,7 +5558,7 @@ def read_raw_cookie_source(args: argparse.Namespace, allow_clipboard: bool) -> s
         return sys.stdin.read()
     if allow_clipboard and sys.platform == "darwin":
         return read_macos_clipboard()
-    print("请提供 Cookie 字符串、--file PATH 或 --from-stdin。", file=sys.stderr)
+    print("Provide a Cookie string, --file PATH, or --from-stdin.", file=sys.stderr)
     return None
 
 
@@ -5502,21 +5573,21 @@ def save_cookie_and_report(raw: str, allow_non_google: bool = False) -> bool:
     if not allow_non_google and not has_google_session_cookie(normalized):
         keys_preview = ", ".join(list(cookies.keys())[:6])
         print(
-            f"仅解析到非 Google 登录字段 ({keys_preview})，缺少 __Secure-1PSID / SAPISID 等核心会话 Cookie，"
-            "已保护原 cookie.txt 不被覆盖。请确认从已登录的 gemini.google.com 请求执行 Copy as cURL。",
+            f"Found only non-login fields ({keys_preview}). Required session cookies such as __Secure-1PSID or SAPISID are missing. "
+            "The existing cookie.txt was preserved. Use Copy as cURL on a signed-in request to gemini.google.com.",
             file=sys.stderr,
         )
         return False
 
     write_secret_file(COOKIE_FILE, normalized + "\n")
     health = check_cookie_health(cookies)
-    print(f"已规范化并保存 {health['total_keys']} 个 Cookie 到 {COOKIE_FILE} (权限 0600)")
+    print(f"Saved {health['total_keys']} normalized cookies to {COOKIE_FILE} (0600)")
     print(
-        f"核心登录 Cookie: {'完整' if health['core_ok'] else '缺少 ' + ', '.join(health['missing_core'])}"
+        f"Core login cookies: {'Complete' if health['core_ok'] else 'Missing ' + ', '.join(health['missing_core'])}"
     )
     print(
-        f"WebChannel 签名字段: "
-        f"{'可用 (' + health['sapisidhash_source'] + ')' if health['signing_ok'] else '缺少 ' + ', '.join(health['missing_signing'])}"
+        f"WebChannel signing fields: "
+        f"{'Available (' + health['sapisidhash_source'] + ')' if health['signing_ok'] else 'Missing ' + ', '.join(health['missing_signing'])}"
     )
     return True
 
@@ -5528,28 +5599,28 @@ def _wait_for_clipboard_cookie(wait_seconds: int, require_new: bool = False) -> 
         parsed = parse_cookie_input(current)
         if parsed and has_google_session_cookie(parsed):
             print(
-                f"当前剪贴板已包含 Google 登录态 Cookie（共 {len(cookie_to_dict(parsed))} 个键），"
-                "正在保存并同步配置...",
+                f"Found Google login cookies on the clipboard ({len(cookie_to_dict(parsed))} keys). "
+                "Saving cookies and syncing configuration...",
                 flush=True,
             )
             return current
         if current.strip():
             if not parsed:
-                print(f"[当前剪贴板未命中] {diagnose_cookie_failure(current)}", flush=True)
+                print(f"[Clipboard] {diagnose_cookie_failure(current)}", flush=True)
             else:
                 keys = list(cookie_to_dict(parsed).keys())
                 print(
-                    f"[当前剪贴板未命中] 仅提取到 {len(keys)} 个非登录键 ({', '.join(keys[:6])})，"
-                    "缺少 Google 登录核心 Cookie。",
+                    f"[Clipboard] Found {len(keys)} non-login keys ({', '.join(keys[:6])}). "
+                    "Required Google login cookies are missing.",
                     flush=True,
                 )
 
     print("", flush=True)
-    print(f"正在实时监听剪贴板（最多等待 {wait_seconds} 秒，按 Ctrl+C 可随时取消）...", flush=True)
-    print("请切到浏览器已登录的 https://gemini.google.com/agent：", flush=True)
-    print("  1. 打开开发者工具 (Command + Option + I) -> 切到 Network 面板并刷新页面；", flush=True)
-    print("  2. 点击任意发往 gemini.google.com 的请求（如 agent 或 batchexecute）；", flush=True)
-    print("  3. 右键该请求 -> Copy -> Copy as cURL（复制完切回终端即自动开始同步）。", flush=True)
+    print(f"Watching the clipboard for up to {wait_seconds} seconds. Press Ctrl+C to cancel.", flush=True)
+    print("Open https://gemini.google.com/agent in your signed-in browser.", flush=True)
+    print("  1. Open Developer Tools (Command + Option + I), select Network, and reload the page.", flush=True)
+    print("  2. Select a request to gemini.google.com, such as agent or batchexecute.", flush=True)
+    print("  3. Right-click the request and choose Copy → Copy as cURL. Sync starts automatically.", flush=True)
 
     start_ts = time.monotonic()
     deadline = start_ts + wait_seconds
@@ -5565,7 +5636,7 @@ def _wait_for_clipboard_cookie(wait_seconds: int, require_new: bool = False) -> 
                 if now >= next_heartbeat:
                     elapsed = int(now - start_ts)
                     print(
-                        f"仍在等待剪贴板更新... ({elapsed}s / {wait_seconds}s，复制发往 gemini.google.com 的 Copy as cURL 后会自动继续)",
+                        f"Still waiting for the clipboard ({elapsed}s / {wait_seconds}s). Copy a request to gemini.google.com as cURL to continue.",
                         flush=True,
                     )
                     next_heartbeat = now + 15.0
@@ -5579,7 +5650,7 @@ def _wait_for_clipboard_cookie(wait_seconds: int, require_new: bool = False) -> 
             parsed_cand = parse_cookie_input(candidate)
             if not parsed_cand:
                 print(
-                    f"[检测到剪贴板更新，长度 {len(candidate)}] {diagnose_cookie_failure(candidate)}",
+                    f"[Clipboard updated, {len(candidate)} characters] {diagnose_cookie_failure(candidate)}",
                     flush=True,
                 )
                 continue
@@ -5588,24 +5659,24 @@ def _wait_for_clipboard_cookie(wait_seconds: int, require_new: bool = False) -> 
             if not has_google_session_cookie(parsed_cand):
                 keys = list(cand_dict.keys())
                 print(
-                    f"[检测到剪贴板更新] 提取到 {len(keys)} 个 Cookie 键 ({', '.join(keys[:6])})，"
-                    "但缺少 Google 登录核心字段 (__Secure-1PSID / SAPISID 等)，"
-                    "请确认选的是发往 gemini.google.com 的已登录请求。",
+                    f"[Clipboard updated] Found {len(keys)} Cookie keys ({', '.join(keys[:6])}). "
+                    "Required Google login cookies such as __Secure-1PSID or SAPISID are missing. "
+                    "Copy a signed-in request to gemini.google.com.",
                     flush=True,
                 )
                 continue
 
             print(
-                f"已捕获包含 Google 登录态的 Cookie（共 {len(cand_dict)} 个键），正在保存并同步配置...",
+                f"Found Google login cookies ({len(cand_dict)} keys). Saving cookies and syncing configuration...",
                 flush=True,
             )
             return candidate
     except KeyboardInterrupt:
-        print("\n已取消剪贴板监听。", file=sys.stderr)
+        print("\nStopped watching the clipboard.", file=sys.stderr)
         return None
 
     print(
-        f"等待超时（{wait_seconds} 秒）：未在剪贴板检测到包含 Google 登录态的有效 Cookie/cURL。",
+        f"Timed out after {wait_seconds} seconds without finding Google login cookies on the clipboard.",
         file=sys.stderr,
     )
     return None
@@ -5651,12 +5722,12 @@ def cmd_login(args: argparse.Namespace) -> int:
             if not profs:
                 continue
             found_total += len(profs)
-            print(pal.header(f"本机 {b_name} 可用 Profile 列表 ({len(profs)} 个)"))
+            print(pal.header(f"Local {b_name} Profiles ({len(profs)})"))
             for p in profs:
                 acct = f" ({mask_secret(p['user_name'], bool(args.show_secrets))})" if p["user_name"] else ""
                 print(f"  • {pal.model(p['profile_id']):16s}  {p['display_name']}{acct}")
         if found_total == 0:
-            print(pal.warn(f"未在本机找到 {raw_b} 浏览器的 Profile 数据目录。"))
+            print(pal.warn(f"No local profile directory found for {raw_b}."))
             return 1
         return 0
 
@@ -5677,17 +5748,17 @@ def cmd_login(args: argparse.Namespace) -> int:
         prof_arg = getattr(args, "profile", None) or (str(auth_cfg.get("profile") or "").strip() or None)
         cfg_auto_refresh = bool(auth_cfg.get("auto_refresh", True)) and not getattr(args, "no_auto_refresh", False)
         try:
-            b_disp = "本地已安装的 Chromium 系" if b_name == "auto" else f"本机 {b_name} "
-            print(pal.meta(f"正在扫描{b_disp}浏览器的 Google 登录会话 (仅只读 .google.com 白名单键)..."), flush=True)
+            b_disp = "locally installed Chromium-based" if b_name == "auto" else f"local {b_name}"
+            print(pal.meta(f"Scanning {b_disp} browser profiles for Google sessions (read-only, allowlisted .google.com cookies)..."), flush=True)
             sessions = _cc.scan_chrome_google_sessions(browser=b_name, profile=prof_arg)
             if not sessions:
-                raise RuntimeError(f"在 {b_name} 中未检测到已登录的 Google 会话 Cookie。")
+                raise RuntimeError(f"No signed-in Google session cookies found in {b_name}.")
 
             for cand in sessions:
                 acct_hint = f" · {mask_secret(cand['user_name'], bool(args.show_secrets))}" if cand["user_name"] else ""
                 print(
                     pal.meta(
-                        f"发现候选会话: {cand['browser']} / {cand['profile_id']} ({cand['display_name']}{acct_hint}, {cand['key_count']} 个键)，正在验证同步..."
+                        f"Found a candidate session in {cand['browser']} / {cand['profile_id']} ({cand['display_name']}{acct_hint}, {cand['key_count']} keys). Verifying..."
                     ),
                     flush=True,
                 )
@@ -5711,27 +5782,27 @@ def cmd_login(args: argparse.Namespace) -> int:
                             save_state(disk)
                         print(
                             pal.ok(
-                                f"已绑定本地 {cand['browser']} ({cand['profile_id']}) 自动无感续期：后续遇到 Cookie 轮换过期将后台自动重连。"
+                                f"Enabled automatic Cookie refresh from {cand['browser']} ({cand['profile_id']}). AGX will reconnect if the cookies expire."
                             )
                         )
                     return 0
 
             if getattr(args, "chrome", False):
-                print(pal.error("已扫描所有候选 Chrome Profile，但均未处于有效的 Gemini 登录状态。"), file=sys.stderr)
+                print(pal.error("None of the scanned Chrome profiles had a valid Gemini session."), file=sys.stderr)
                 return 1
-            print(pal.warn("本地 Chrome 会话未处于有效登录态，自动回退至剪贴板 Copy as cURL 模式...\n"), flush=True)
+            print(pal.warn("No valid local Chrome session found. Trying clipboard import via Copy as cURL...\n"), flush=True)
         except Exception as exc:  # noqa: BLE001
             if getattr(args, "chrome", False):
-                print(pal.error(f"扫描本地浏览器 Cookie 失败: {exc}"), file=sys.stderr)
+                print(pal.error(f"Could not read local browser cookies: {exc}"), file=sys.stderr)
                 return 1
-            print(pal.warn(f"自动扫描本地 Chrome 未命中 ({exc})，已回退至剪贴板捕获模式...\n"), flush=True)
+            print(pal.warn(f"Local Chrome scan failed ({exc}). Trying clipboard import...\n"), flush=True)
 
     has_explicit_source = bool(args.file or args.from_stdin or args.cookie_text)
     interactive_clipboard = not has_explicit_source and sys.stdin.isatty() and sys.platform == "darwin"
 
     if args.wait or args.wait_new:
         if sys.platform != "darwin":
-            print("--wait 剪贴板监听模式仅支持 macOS；请改用 --chrome、--from-stdin 或 --file。", file=sys.stderr)
+            print("Clipboard monitoring with --wait requires macOS. Use --chrome, --from-stdin, or --file.", file=sys.stderr)
             return 1
         raw = _wait_for_clipboard_cookie(args.wait_seconds, require_new=bool(args.wait_new))
     elif interactive_clipboard and not args.no_wait:
@@ -5757,8 +5828,8 @@ def cmd_login(args: argparse.Namespace) -> int:
             save_state(disk)
     if not state.get("logged_in") and not args.allow_unauth:
         print(
-            "警告: 已保存 Cookie，但服务端判定当前会话未登录或已过期。"
-            "请确认浏览器已登录 https://gemini.google.com/agent 后重新运行 `agx login`。",
+            "Cookies were saved, but the server reports that the session is signed out or expired. "
+            "Confirm that you are signed in at https://gemini.google.com/agent and run `agx login` again.",
             file=sys.stderr,
         )
         return 1
@@ -5807,43 +5878,46 @@ def cmd_status(args: argparse.Namespace) -> int:
     defaults = get_effective_defaults(state)
     default_model_label = _resolve_default_model_label(defaults, state)
 
-    print(pal.header("agx 本地状态"))
-    print(f"Cookie 文件: {COOKIE_FILE} ({pal.ok('存在') if COOKIE_FILE.exists() else pal.warn('不存在')})")
+    print(pal.header("agx Local Status"))
+    print(f"Cookie file: {COOKIE_FILE} ({pal.ok('exists') if COOKIE_FILE.exists() else pal.warn('missing')})")
     print(
-        f"Cookie 状态: 共 {health['total_keys']} 个键 | "
-        f"核心登录={pal.ok('完整') if health['core_ok'] else pal.warn('不完整')} | "
-        f"WebChannel签名={pal.ok('可用') if health['signing_ok'] else pal.warn('不可用')}"
+        f"Cookie status: {health['total_keys']} keys | "
+        f"core login={pal.ok('complete') if health['core_ok'] else pal.warn('incomplete')} | "
+        f"WebChannel signing={pal.ok('available') if health['signing_ok'] else pal.warn('unavailable')}"
     )
     if not state.get("synced_at"):
-        print(pal.warn("同步缓存: 尚未初始化（请运行 `agx login` 完成首次同步）"))
+        print(pal.warn("Session cache is empty. Run `agx login` to sync it."))
         print(
-            f"默认配置: 模型={pal.model(default_model_label)} | input={defaults['model']} | "
-            f"mode_id={defaults['mode_id'] or '(自动)'} | "
+            f"Default configuration: model={pal.model(default_model_label)} | input={defaults['model']} | "
+            f"mode_id={defaults['mode_id'] or '(automatic)'} | "
             f"effort={defaults['effort']} | mode={defaults['mode']} | feature={defaults['feature_mode']}"
         )
         return 0
 
     logged_in = bool(state.get("logged_in"))
-    print(f"上次同步: {pal.meta(str(state.get('synced_at', '')))} | 登录状态: {pal.ok('已登录') if logged_in else pal.warn('未登录')}")
+    print(f"Last sync: {pal.meta(str(state.get('synced_at', '')))} | Login status: {pal.ok('Signed in') if logged_in else pal.warn('Signed out')}")
     if state.get("email") or state.get("gaia_id"):
         print(
-            f"账号标识: email={mask_secret(state.get('email', ''), args.show_secrets)} | "
-            f"authuser={state.get('authuser', '0')} | rpc_prefix={state.get('rpc_prefix', DEFAULT_RPC_PREFIX)}"
+            f"Account: email={mask_secret(state.get('email', ''), args.show_secrets)} | "
+            f"authuser={mask_secret(state.get('authuser', '0'), args.show_secrets)} | "
+            f"rpc_prefix={mask_secret(state.get('rpc_prefix', DEFAULT_RPC_PREFIX), args.show_secrets)}"
         )
     print(
-        f"默认配置: 模型={pal.model(default_model_label)} | input={defaults['model']} | "
-        f"mode_id={defaults['mode_id'] or '(自动)'} | "
+        f"Default configuration: model={pal.model(default_model_label)} | input={defaults['model']} | "
+        f"mode_id={defaults['mode_id'] or '(automatic)'} | "
         f"effort={defaults['effort']} | mode={defaults['mode']} | feature={defaults['feature_mode']}"
     )
     last_conv = state.get("last_conversation")
-    if isinstance(last_conv, dict) and last_conv.get("conversationId"):
+    if isinstance(last_conv, dict) and last_conv.get("conversationId") and not args.show_secrets:
+        print(f"Last conversation: {pal.meta('(saved)')}")
+    elif isinstance(last_conv, dict) and last_conv.get("conversationId"):
         print(
-            f"最近会话: {pal.meta('conversationId=' + str(last_conv.get('conversationId')))} | "
+            f"Last conversation: {pal.meta('conversationId=' + str(last_conv.get('conversationId')))} | "
             f"{pal.meta('parentRequestId=' + str(last_conv.get('parentRequestId', '-')))} | "
             f"{pal.meta('parentResponseId=' + str(last_conv.get('parentResponseId', '-')))}"
         )
     else:
-        print(f"最近会话: {pal.meta('(无)')}")
+        print(f"Last conversation: {pal.meta('(none)')}")
     return 0
 
 
@@ -5871,16 +5945,16 @@ def cmd_models(args: argparse.Namespace) -> int:
     models = state.get("available_models", [])
     default_model_label = _resolve_default_model_label(defaults, state)
 
-    print(pal.header("当前默认配置 (用 `agx use ...` 修改)"))
+    print(pal.header("Default Configuration (change with `agx use ...`)"))
     print(
-        f"  模型={pal.model(default_model_label)} | input={defaults['model']} | "
-        f"mode_id={defaults['mode_id'] or '(自动)'} | "
+        f"  model={pal.model(default_model_label)} | input={defaults['model']} | "
+        f"mode_id={defaults['mode_id'] or '(automatic)'} | "
         f"effort={defaults['effort']} | mode={defaults['mode']} | feature={defaults['feature_mode']}"
     )
 
     print("")
     if isinstance(models, list) and models:
-        print(pal.header(f"当前账号实时可用模型 (otAQ7b, 共 {len(models)} 个)"))
+        print(pal.header(f"Models Available to This Account (otAQ7b, {len(models)})"))
         for item in models:
             disp = model_display_name_from_record(item)
             aliases = model_short_aliases(item)
@@ -5889,7 +5963,7 @@ def cmd_models(args: argparse.Namespace) -> int:
             mid = item.get("id", "")
             print(f"  - {pal.model(f'{disp:14s}')}  {pal.ok(f'{alias_str:24s}')}  {pal.meta(f'[{mid} | {cat_tag}]')}")
     else:
-        print(pal.warn("当前未获取到账号实时模型列表，可运行 `agx sync` 刷新。"))
+        print(pal.warn("No account model list available. Run `agx sync` to refresh it."))
 
     cat_to_live_names: dict[str, list[str]] = {}
     if isinstance(models, list):
@@ -5900,17 +5974,17 @@ def cmd_models(args: argparse.Namespace) -> int:
                 )
 
     print("")
-    print(pal.header("支持的 --model / -m 模型类别别名（含真实模型代号直选）"))
+    print(pal.header("Supported Model Aliases and Codenames (--model / -m)"))
     for alias, (enum_name, proto_num) in MODE_CATEGORY_SPECS.items():
         live_names = cat_to_live_names.get(enum_name, [])
-        live_suffix = f"  当前账号: {', '.join(live_names)}" if live_names else ""
+        live_suffix = f"  Available to this account: {', '.join(live_names)}" if live_names else ""
         print(
             f"  - {alias:14s} -> {enum_name} (525001261.field 15 = {proto_num})"
             f"{pal.model(live_suffix)}"
         )
 
     print("")
-    print(pal.header("支持的 --effort / -e 思考强度档位"))
+    print(pal.header("Supported Effort Levels (--effort / -e)"))
     for alias, (enum_name, proto_num) in EFFORT_SPECS.items():
         print(f"  - {alias:14s} -> {enum_name} (525001261.field 16 = {proto_num})")
     return 0
@@ -5936,7 +6010,7 @@ def cmd_use(args: argparse.Namespace) -> int:
         eff = get_effective_defaults(state)
         label = _resolve_default_model_label(eff, state)
         print(
-            f"{pal.ok('已重置为内置默认配置:')} 模型={pal.model(label)} | "
+            f"{pal.ok('Restored built-in defaults:')} model={pal.model(label)} | "
             f"effort={eff['effort']} | mode={eff['mode']} | feature={eff['feature_mode']}"
         )
         return 0
@@ -6003,10 +6077,10 @@ def cmd_use(args: argparse.Namespace) -> int:
 
     eff = get_effective_defaults(state)
     label = _resolve_default_model_label(eff, state)
-    prefix = pal.ok("已更新默认配置:") if changed else pal.header("当前默认配置:")
+    prefix = pal.ok("Updated default configuration:") if changed else pal.header("Default configuration:")
     print(
-        f"{prefix} 模型={pal.model(label)} | input={eff['model']} | "
-        f"mode_id={eff['mode_id'] or '(自动)'} | "
+        f"{prefix} model={pal.model(label)} | input={eff['model']} | "
+        f"mode_id={eff['mode_id'] or '(automatic)'} | "
         f"effort={eff['effort']} | mode={eff['mode']} | feature={eff['feature_mode']}"
     )
     return 0
@@ -6041,11 +6115,11 @@ def cmd_chat(args: argparse.Namespace) -> int:
 
     if prompt is None or prompt == "-":
         if sys.stdin.isatty():
-            print("请提供提示词，例如: agx chat \"你好\"，或通过管道传入。", file=sys.stderr)
+            print("Provide a prompt, for example `agx chat \"Hello\"`, or pipe one through standard input.", file=sys.stderr)
             return 1
         prompt = sys.stdin.read().strip()
     if not prompt:
-        print("提示词不能为空。", file=sys.stderr)
+        print("The prompt cannot be empty.", file=sys.stderr)
         return 1
 
     cookie_str = load_cookie()
@@ -6067,8 +6141,8 @@ def cmd_chat(args: argparse.Namespace) -> int:
 
     if not state.get("logged_in") and not args.allow_unauth:
         print(
-            "当前状态为未登录。请先运行 `agx login` 自动连接本机 Chrome（或从剪贴板导入），"
-            "或传入 --allow-unauth 仅做协议层探活。",
+            "No active login. Run `agx login` to connect to local Chrome or import from the clipboard, "
+            "or pass --allow-unauth to check connectivity without signing in.",
             file=sys.stderr,
         )
         return 1
@@ -6081,14 +6155,14 @@ def cmd_chat(args: argparse.Namespace) -> int:
             if conv_target == "__PICK__" or conv_target.startswith("__PICK__:"):
                 if not sys.stdin.isatty() or is_structured_out:
                     print(
-                        pal.error("非交互模式或 JSON 输出下 `-r/--resume` 必须显式指定会话 ID、网页 URL 或分享短链。"),
+                        pal.error("In non-interactive mode or with JSON output, `-r/--resume` requires a conversation ID, a page URL, or a share link."),
                         file=sys.stderr,
                     )
                     return 1
                 pick_q = conv_target.split(":", 1)[1] if ":" in conv_target else ""
                 chosen_cid = _isup.run_conversation_picker_cli(state, cookie_str, pal, query=pick_q)
                 if not chosen_cid:
-                    print(pal.warn("已取消选择历史会话。"), file=sys.stderr)
+                    print(pal.warn("Canceled conversation selection."), file=sys.stderr)
                     return 1
                 conv_target = chosen_cid
 
@@ -6107,9 +6181,9 @@ def cmd_chat(args: argparse.Namespace) -> int:
                 args.parent_response_id = resolved["parent_response_id"]
             if resolved.get("source") != "direct_id" and not is_structured_out:
                 title_part = f" ({resolved['title']})" if resolved.get("title") else ""
-                print(pal.meta(f"已定位历史会话: {args.conversation_id}{title_part}"), flush=True)
+                print(pal.meta(f"Found conversation: {args.conversation_id}{title_part}"), flush=True)
         except Exception as exc:  # noqa: BLE001
-            print(pal.error(f"解析目标会话失败: {exc}"), file=sys.stderr)
+            print(pal.error(f"Could not resolve the conversation: {exc}"), file=sys.stderr)
             return 1
 
     try:
@@ -6118,9 +6192,9 @@ def cmd_chat(args: argparse.Namespace) -> int:
         prompt, attached_files = _isup.expand_at_file_references(prompt)
         if attached_files and not is_structured_out:
             names = ", ".join(f"{x['ref']} ({x['bytes']}B)" for x in attached_files)
-            print(pal.meta(f"已内联本地文件: {names}"), flush=True)
+            print(pal.meta(f"Included local files: {names}"), flush=True)
     except Exception as exc:  # noqa: BLE001
-        print(pal.error(f"读取 @file 附件失败: {exc}"), file=sys.stderr)
+        print(pal.error(f"Could not read @file attachment: {exc}"), file=sys.stderr)
         return 1
 
     defaults = get_effective_defaults(state)
@@ -6232,7 +6306,7 @@ def cmd_chat(args: argparse.Namespace) -> int:
                     chrome_turn_retried = True
                     cookie_str = new_ck
                     state.update(new_st)
-                    print(pal.ok("[自动续期] 已从本机 Chrome 刷新最新会话 Cookie，正在自动重试..."), flush=True)
+                    print(pal.ok("[Auto-refresh] Updated session cookies from local Chrome. Retrying..."), flush=True)
                     continue
             except Exception:  # noqa: BLE001
                 pass
@@ -6257,7 +6331,7 @@ def cmd_chat(args: argparse.Namespace) -> int:
             args.parent_response_id = str(summary["responseId"])
         args.cont = False
         cur_prompt = chosen_reply
-        print(pal.accent(f"\n❯ 已提交选择，正在继续对话…\n"), flush=True)
+        print(pal.accent(f"\n❯ Submitted selection. Continuing the conversation…\n"), flush=True)
 
 
 def parse_maziqc_conversations(parsed: Any) -> tuple[list[dict[str, Any]], str]:
@@ -6278,10 +6352,10 @@ def parse_maziqc_conversations(parsed: Any) -> tuple[list[dict[str, Any]], str]:
             if not isinstance(item, list) or not item:
                 continue
             cid = str(item[0] or "").strip() if len(item) > 0 else ""
-            title = str(item[1] or "").strip() if len(item) > 1 and item[1] is not None else "(无标题)"
+            title = str(item[1] or "").strip() if len(item) > 1 and item[1] is not None else "(untitled)"
             pinned = bool(item[2]) if len(item) > 2 and item[2] is not None else False
             if cid:
-                convs.append({"id": cid, "title": title or "(无标题)", "pinned": pinned})
+                convs.append({"id": cid, "title": title or "(untitled)", "pinned": pinned})
     return convs, next_page_token
 
 
@@ -6306,7 +6380,7 @@ def cmd_list(args: argparse.Namespace) -> int:
         print("")
 
     if not state.get("logged_in") and not args.allow_unauth:
-        print("当前状态为未登录，请先执行 `agx login` 或加 --allow-unauth 探活。", file=sys.stderr)
+        print("No active login. Run `agx login` or use --allow-unauth to check connectivity without signing in.", file=sys.stderr)
         return 1
 
     import interactive_support as _isup
@@ -6320,26 +6394,26 @@ def cmd_list(args: argparse.Namespace) -> int:
         allow_interactive_bootstrap=(not args.allow_unauth and sys.stdin.isatty()),
     )
     http_status = str(res.get("http_status") or "000")
-    print(f"{pal.meta('HTTP 状态:')} {pal.ok(http_status) if http_status == '200' else pal.error(http_status)}")
+    print(f"{pal.meta('HTTP status:')} {pal.ok(http_status) if http_status == '200' else pal.error(http_status)}")
     if res.get("refreshed_from_chrome"):
-        print(pal.ok("检测到旧 Cookie 已轮换，已自动从本机 Chrome 刷新登录态。"))
+        print(pal.ok("Refreshed the rotated session cookies from local Chrome."))
     if res.get("auth_expired") and not args.allow_unauth:
         print(
-            pal.error("当前 Google 登录 Cookie 已过期失效，MaZiqc 未返回会话。")
-            + pal.warn("（请执行一次 `agx login` 自动连接本机 Chrome）"),
+            pal.error("Google login cookies expired. MaZiqc returned no conversations.")
+            + pal.warn(" Run `agx login` to connect to local Chrome."),
             file=sys.stderr,
         )
         return 1
 
     convs = list(res.get("conversations") or [])
     next_token = str(res.get("next_page_token") or "")
-    label = "全部会话" if args.all else "Agent 会话"
-    print(pal.header(f"获取到 {label} 列表 ({len(convs)} 条):"))
+    label = "All conversations" if args.all else "Agent conversations"
+    print(pal.header(f"{label} ({len(convs)}):"))
     for item in convs:
-        pin_tag = pal.warn(" [置顶]") if item.get("pinned") else ""
+        pin_tag = pal.warn(" [Pinned]") if item.get("pinned") else ""
         print(f"  - {pal.meta(item['id'])}: {item['title']}{pin_tag}")
     if next_token:
-        print(pal.meta(f"  (还有更多会话，nextPageToken={mask_secret(next_token, False)})"))
+        print(pal.meta(f"  (More conversations available, nextPageToken={mask_secret(next_token, False)})"))
     return 0 if http_status == "200" else 1
 
 
@@ -6891,7 +6965,7 @@ class ReplSession:
         if cmd_l == "/status":
             cookies = cookie_to_dict(self.cookie_str)
             health = check_cookie_health(cookies)
-            sess_desc = self.conv_id if self.conv_id else "新会话"
+            sess_desc = "已保存" if self.conv_id else "新会话"
             print(pal.header("当前交互会话状态"))
             print(f"  模型 / 强度: {pal.model(self.current_model_display())} | effort={self.effort} | thinking={self.thinking_mode}")
             print(f"  通道 / 排版: mode={self.mode} | feature={self.feature_mode} | markdown={self.markdown_mode}")
@@ -7368,7 +7442,7 @@ def _add_color_option(subparser: argparse.ArgumentParser) -> None:
         "--color",
         choices=("auto", "always", "never"),
         default=argparse.SUPPRESS,
-        help="终端颜色模式: auto(TTY 自动开启) / always / never",
+        help="Terminal color mode (auto enables color in a TTY, always, never)",
     )
 
 
@@ -7378,13 +7452,13 @@ def _add_chat_runtime_options(subparser: argparse.ArgumentParser) -> None:
         "--mode",
         choices=("http", "webchannel"),
         default=None,
-        help="传输通道：http=BG3 executeSubscription，webchannel=BG3 /v1/executeGraphqlStream",
+        help="Transport: http for BG3 executeSubscription or webchannel for BG3 /v1/executeGraphqlStream",
     )
     subparser.add_argument(
         "--feature-mode",
         choices=("auto", "remy", "janus", "vesper", "chat"),
         default=None,
-        help="Agent 子模式 (auto 自动检测 / remy 标准沙盒 / janus / vesper / chat 普通网页对话)",
+        help="Agent mode (auto, remy, janus, vesper, or chat)",
     )
     subparser.add_argument(
         "-m",
@@ -7392,18 +7466,18 @@ def _add_chat_runtime_options(subparser: argparse.ArgumentParser) -> None:
         "--mode-category",
         dest="model",
         default=None,
-        help="模型代号(如 carbon/neon/hydrogen)、类别(auto/fast/thinking/pro/ultra)或 16 位 modeId",
+        help="Model codename (carbon, neon, hydrogen), category (auto, fast, thinking, pro, ultra), or 16-digit modeId",
     )
-    subparser.add_argument("--mode-id", default=None, help="显式指定 16 位十六进制 requestedModeId")
+    subparser.add_argument("--mode-id", default=None, help="Explicit 16-digit hexadecimal requestedModeId")
     subparser.add_argument(
         "-e",
         "--effort",
         "--thinking-level",
         dest="effort",
         default=None,
-        help="思考强度: auto / low(standard) / medium / high(extended) / max(xhigh/deep-think)",
+        help="Thinking effort (auto, low/standard, medium, high/extended, max/xhigh/deep-think)",
     )
-    subparser.add_argument("--routing-variant-id", default=None, help="指定 routingVariantId")
+    subparser.add_argument("--routing-variant-id", default=None, help="Set the routingVariantId")
     subparser.add_argument(
         "-r",
         "--resume",
@@ -7412,26 +7486,26 @@ def _add_chat_runtime_options(subparser: argparse.ArgumentParser) -> None:
         nargs="?",
         const="__PICK__",
         default=None,
-        help="不传值时弹出网页历史会话选择器；也可直接传 c_xxx、网页 URL 或 share.gemini.google 分享链接",
+        help="Choose a conversation interactively, or pass a c_xxx ID, web URL, or share.gemini.google link",
     )
-    subparser.add_argument("--parent-request-id", help="指定父请求 ID")
-    subparser.add_argument("--parent-response-id", help="指定父响应 ID")
+    subparser.add_argument("--parent-request-id", help="Set the parent request ID")
+    subparser.add_argument("--parent-response-id", help="Set the parent response ID")
     subparser.add_argument(
         "--timeout",
         type=int,
         default=None,
-        help=f"流式无响应空闲超时秒数（默认读取 network.stream_timeout 或 {DEFAULT_STREAM_TIMEOUT}；持续收到思考或正文期间自动续期）",
+        help=f"Stream idle timeout in seconds (defaults to network.stream_timeout or {DEFAULT_STREAM_TIMEOUT}; resets on each thought or response)",
     )
-    subparser.add_argument("--no-stream", action="store_true", help="关闭增量流式输出，等待完整响应后汇总打印")
+    subparser.add_argument("--no-stream", action="store_true", help="Wait for the full response before printing")
     subparser.add_argument(
         "--markdown",
         choices=("auto", "plain", "raw"),
         default="auto",
-        help="输出排版模式: auto(默认普通回复清洗符号, 真 Markdown 文档原样保留) / plain / raw",
+        help="Output formatting (auto preserves Markdown documents, plain strips formatting, raw preserves Markdown)",
     )
     _add_color_option(subparser)
-    subparser.add_argument("--allow-unauth", action="store_true", help="允许无登录态时发包探活")
-    subparser.add_argument("--auto-sync", action="store_true", help="发包前先重新同步页面参数")
+    subparser.add_argument("--allow-unauth", action="store_true", help="Check connectivity without signing in")
+    subparser.add_argument("--auto-sync", action="store_true", help="Sync page configuration before sending the request")
 
 
 def build_parser() -> argparse.ArgumentParser:
@@ -7439,93 +7513,93 @@ def build_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(
         prog="agx",
         allow_abbrev=False,
-        description="agx 终端客户端（支持 Claude Code 风格连续交互、Thinking 流式、彩色排版与模型切换）",
+        description="agx terminal client for Gemini chat, streaming thoughts, and model selection",
     )
     parser.add_argument(
         "--color",
         choices=("auto", "always", "never"),
         default="auto",
-        help="终端颜色模式: auto(TTY 自动开启) / always / never",
+        help="Terminal color mode (auto enables color in a TTY, always, never)",
     )
     sub = parser.add_subparsers(dest="command", required=False)
 
-    p_login = sub.add_parser("login", help="自动扫描本机 Chrome 登录态直连（含过期自动续期），或从剪贴板/文件导入 Cookie")
-    p_login.add_argument("cookie_text", nargs="?", help="可选：直接粘贴的 Cookie 或 cURL 文本")
-    p_login.add_argument("--chrome", action="store_true", help="强制从本机 Chrome/Chromium 浏览器自动提取登录态（macOS/Linux 默认优先）")
-    p_login.add_argument("--browser", choices=("auto", "chrome", "canary", "chromium", "brave", "edge", "arc"), default=None, help="指定要扫描的 Chromium 内核浏览器（默认 auto 自动跨浏览器探测，可通过 `agx config set auth.browser` 固定）")
-    p_login.add_argument("--profile", default=None, help="指定浏览器 Profile 名称或邮箱（如 'Default' 或 'Profile 1'，默认自动优选已登录 Profile）")
-    p_login.add_argument("--list-profiles", action="store_true", help="只读列出本机检测到的浏览器 Profile 列表")
-    p_login.add_argument("--no-auto-refresh", action="store_true", help="禁用后续遇到 1061 过期时从本地 Chrome 后台自动续期")
-    p_login.add_argument("--clipboard", action="store_true", help="跳过浏览器数据库扫描，改用剪贴板 Copy as cURL 导入")
-    p_login.add_argument("--file", help="从指定文件读取 Cookie / Copy as cURL / cookies.txt")
-    p_login.add_argument("--from-stdin", action="store_true", help="从标准输入读取多行内容")
-    p_login.add_argument("--wait", action="store_true", help="监听剪贴板直到捕获有效 Google Cookie/cURL")
-    p_login.add_argument("--wait-new", action="store_true", help="忽略当前剪贴板旧内容，强制等待下一次新复制")
-    p_login.add_argument("--no-wait", action="store_true", help="非监听模式：仅检查当前剪贴板，未命中直接退出")
-    p_login.add_argument("--wait-seconds", type=int, default=180, help="剪贴板监听最大等待秒数（默认 180）")
-    p_login.add_argument("--authuser", default=None, help="显式指定多账号槽位编号（默认自动从 cURL 识别或 0）")
-    p_login.add_argument("--allow-unauth", action="store_true", help="允许无登录态探活")
-    p_login.add_argument("--show-secrets", action="store_true", help="同步报告中显示明文令牌")
+    p_login = sub.add_parser("login", help="Sign in with local Chrome and automatic renewal, or import cookies from the clipboard or a file")
+    p_login.add_argument("cookie_text", nargs="?", help="Paste a Cookie string or cURL command")
+    p_login.add_argument("--chrome", action="store_true", help="Read session cookies from local Chrome or Chromium (preferred on macOS and Linux)")
+    p_login.add_argument("--browser", choices=("auto", "chrome", "canary", "chromium", "brave", "edge", "arc"), default=None, help="Chromium-based browser to scan (default: auto; override with `agx config set auth.browser`)")
+    p_login.add_argument("--profile", default=None, help="Browser profile name or email, such as 'Default' or 'Profile 1' (default: detect a signed-in profile)")
+    p_login.add_argument("--list-profiles", action="store_true", help="List detected local browser profiles")
+    p_login.add_argument("--no-auto-refresh", action="store_true", help="Disable automatic Cookie refresh after error 1061")
+    p_login.add_argument("--clipboard", action="store_true", help="Import a Copy as cURL command from the clipboard")
+    p_login.add_argument("--file", help="Read a Cookie, Copy as cURL command, or cookies.txt from a file")
+    p_login.add_argument("--from-stdin", action="store_true", help="Read multiline input from standard input")
+    p_login.add_argument("--wait", action="store_true", help="Watch the clipboard for a valid Google Cookie or cURL command")
+    p_login.add_argument("--wait-new", action="store_true", help="Wait for the next clipboard update")
+    p_login.add_argument("--no-wait", action="store_true", help="Check the current clipboard once")
+    p_login.add_argument("--wait-seconds", type=int, default=180, help="Maximum clipboard wait in seconds (default: 180)")
+    p_login.add_argument("--authuser", default=None, help="Google account slot (default: detect from cURL, or use 0)")
+    p_login.add_argument("--allow-unauth", action="store_true", help="Check connectivity without signing in")
+    p_login.add_argument("--show-secrets", action="store_true", help="Show unmasked tokens in the sync report")
     _add_color_option(p_login)
     p_login.set_defaults(func=cmd_login)
 
-    p_set = sub.add_parser("set-cookie", help="导入并清洗 Cookie 到本地 cookie.txt (0600)")
-    p_set.add_argument("cookie_text", nargs="?", help="直接粘贴的 Cookie、cURL 或 Netscape 文本")
-    p_set.add_argument("--file", help="从指定文件读取 Cookie / Copy as cURL / cookies.txt")
-    p_set.add_argument("--from-stdin", action="store_true", help="从标准输入读取多行内容")
-    p_set.add_argument("--sync", action="store_true", help="保存后立即同步页面动态配置")
-    p_set.add_argument("--allow-unauth", action="store_true", help="配合 --sync 允许无登录态探活")
-    p_set.add_argument("--show-secrets", action="store_true", help="同步报告中显示明文令牌")
+    p_set = sub.add_parser("set-cookie", help="Import and normalize cookies into the local cookie.txt file (0600)")
+    p_set.add_argument("cookie_text", nargs="?", help="Paste a Cookie string, cURL command, or Netscape cookie export")
+    p_set.add_argument("--file", help="Read a Cookie, Copy as cURL command, or cookies.txt from a file")
+    p_set.add_argument("--from-stdin", action="store_true", help="Read multiline input from standard input")
+    p_set.add_argument("--sync", action="store_true", help="Sync page configuration immediately after saving")
+    p_set.add_argument("--allow-unauth", action="store_true", help="Allow --sync to check connectivity without signing in")
+    p_set.add_argument("--show-secrets", action="store_true", help="Show unmasked tokens in the sync report")
     _add_color_option(p_set)
     p_set.set_defaults(func=cmd_set_cookie)
 
-    p_sync = sub.add_parser("sync", help="自动抓取登录态页面参数、XSRF、灰度开关与可用模型")
-    p_sync.add_argument("--cookie-file", help="临时指定其他 Cookie 文件")
-    p_sync.add_argument("--authuser", default=None, help="指定 Google 多账号编号（如 0 / 1）")
-    p_sync.add_argument("--allow-unauth", action="store_true", help="允许无登录态时执行协议探活")
-    p_sync.add_argument("--show-secrets", action="store_true", help="终端输出完整令牌而不打码")
+    p_sync = sub.add_parser("sync", help="Sync page configuration, XSRF token, feature flags, and available models")
+    p_sync.add_argument("--cookie-file", help="Use a different Cookie file for this sync")
+    p_sync.add_argument("--authuser", default=None, help="Select a Google account slot, such as 0 or 1")
+    p_sync.add_argument("--allow-unauth", action="store_true", help="Check connectivity without signing in")
+    p_sync.add_argument("--show-secrets", action="store_true", help="Show unmasked tokens")
     _add_color_option(p_sync)
     p_sync.set_defaults(func=cmd_sync)
 
-    p_status = sub.add_parser("status", help="查看当前登录状态、默认配置与最近会话坐标")
-    p_status.add_argument("--verify", action="store_true", help="联网重新同步并校验登录态")
-    p_status.add_argument("--allow-unauth", action="store_true", help="配合 --verify 允许无登录态探活")
-    p_status.add_argument("--show-secrets", action="store_true", help="显示明文账号与令牌")
+    p_status = sub.add_parser("status", help="Show login status, defaults, and the most recent conversation")
+    p_status.add_argument("--verify", action="store_true", help="Sync with the server and verify the login session")
+    p_status.add_argument("--allow-unauth", action="store_true", help="Allow --verify to check connectivity without signing in")
+    p_status.add_argument("--show-secrets", action="store_true", help="Show unmasked account information and tokens")
     _add_color_option(p_status)
     p_status.set_defaults(func=cmd_status)
 
-    p_models = sub.add_parser("models", help="查看当前账号可用模型、默认配置与全部模型/effort 参数表")
-    p_models.add_argument("--refresh", action="store_true", help="重新向服务端请求实时可用模型清单")
-    p_models.add_argument("--allow-unauth", action="store_true", help="允许无登录态初始化探活")
+    p_models = sub.add_parser("models", help="Show available models, defaults, model aliases, and effort levels")
+    p_models.add_argument("--refresh", action="store_true", help="Fetch the current list of models from the server")
+    p_models.add_argument("--allow-unauth", action="store_true", help="Check connectivity without signing in")
     _add_color_option(p_models)
     p_models.set_defaults(func=cmd_models)
 
-    p_use = sub.add_parser("use", help="设置或重置默认的模型、effort、传输模式与 Agent 模式")
-    p_use.add_argument("-m", "--model", "--mode-category", dest="model", default=None, help="默认模型代号(如 carbon/neon/hydrogen)、类别或 16 位 modeId")
-    p_use.add_argument("--mode-id", default=None, help="默认 16 位十六进制 modeId（传 auto/clear 可清除）")
-    p_use.add_argument("-e", "--effort", "--thinking-level", dest="effort", default=None, help="默认思考强度 (auto/low/medium/high/max)")
-    p_use.add_argument("--mode", choices=("http", "webchannel"), default=None, help="默认传输模式")
-    p_use.add_argument("--feature-mode", choices=("auto", "remy", "janus", "vesper", "chat"), default=None, help="默认 Agent 子模式 (auto / remy / janus / vesper / chat)")
-    p_use.add_argument("--routing-variant-id", default=None, help="默认 routingVariantId")
-    p_use.add_argument("--reset", action="store_true", help="恢复为内置默认配置")
+    p_use = sub.add_parser("use", help="Set or reset the default model, effort, transport, and Agent mode")
+    p_use.add_argument("-m", "--model", "--mode-category", dest="model", default=None, help="Default model codename, category, or 16-digit modeId")
+    p_use.add_argument("--mode-id", default=None, help="Default 16-digit hexadecimal modeId (use auto or clear to reset)")
+    p_use.add_argument("-e", "--effort", "--thinking-level", dest="effort", default=None, help="Default thinking effort (auto, low, medium, high, or max)")
+    p_use.add_argument("--mode", choices=("http", "webchannel"), default=None, help="Default transport")
+    p_use.add_argument("--feature-mode", choices=("auto", "remy", "janus", "vesper", "chat"), default=None, help="Default Agent mode (auto, remy, janus, vesper, or chat)")
+    p_use.add_argument("--routing-variant-id", default=None, help="Default routingVariantId")
+    p_use.add_argument("--reset", action="store_true", help="Restore built-in defaults")
     _add_color_option(p_use)
     p_use.set_defaults(func=cmd_use)
 
-    p_chat = sub.add_parser("chat", help="发起 agx 对话（加 -i 可直接进入交互 TUI）")
-    p_chat.add_argument("prompt", nargs="?", help="发送给 Agent 的提示词文本（传 - 或留空可从标准输入管道读取）")
-    p_chat.add_argument("--dm", action="store_true", help="标记为 Agent Direct Message")
-    p_chat.add_argument("--continue", dest="cont", action="store_true", help="沿用上次缓存的会话继续对话")
-    p_chat.add_argument("--print-curl", action="store_true", help="打印脱敏后的可复现 curl 命令")
-    p_chat.add_argument("--raw", action="store_true", help="直接打印原始流式响应内容")
+    p_chat = sub.add_parser("chat", help="Start a conversation (add -i for interactive mode)")
+    p_chat.add_argument("prompt", nargs="?", help="Prompt to send (pass - or omit it to read from standard input)")
+    p_chat.add_argument("--dm", action="store_true", help="Send as an Agent Direct Message")
+    p_chat.add_argument("--continue", dest="cont", action="store_true", help="Resume the last cached conversation")
+    p_chat.add_argument("--print-curl", action="store_true", help="Print a reproducible curl command with sensitive values masked")
+    p_chat.add_argument("--raw", action="store_true", help="Print the raw stream response")
     p_chat.add_argument(
         "--output-format",
         choices=("text", "json", "ndjson"),
         default="text",
-        help="输出格式：text(默认终端排版) / json(单对象结构化JSON) / ndjson(流式事件JSON)",
+        help="Output format (text, json for one object, ndjson for streaming events)",
     )
-    p_chat.add_argument("--show-thoughts", action="store_true", help="实时展示模型思考过程摘要")
-    p_chat.add_argument("-i", "--interactive", action="store_true", help="进入全屏交互 TUI（非 TTY 自动回退行式交互）")
-    p_chat.add_argument("--classic", "--no-tui", dest="classic", action="store_true", help="配合 -i 强制使用经典行式 REPL")
+    p_chat.add_argument("--show-thoughts", action="store_true", help="Show live thinking summaries")
+    p_chat.add_argument("-i", "--interactive", action="store_true", help="Open the full-screen interface (falls back to line mode without a TTY)")
+    p_chat.add_argument("--classic", "--no-tui", dest="classic", action="store_true", help="Use the classic line-based REPL with -i")
     _add_chat_runtime_options(p_chat)
     p_chat.set_defaults(func=cmd_chat)
 
@@ -7564,15 +7638,15 @@ def build_parser() -> argparse.ArgumentParser:
                     args.conversation_id = raw_t
         return cmd_repl(args)
 
-    p_resume = sub.add_parser("resume", help="弹出 Gemini 网页历史会话列表，交互选择并直接续聊（也可直接传关键字/ID/分享链接）")
-    p_resume.add_argument("target", nargs="?", default=None, help="可选：搜索关键字、会话 ID、网页 URL 或分享短链")
+    p_resume = sub.add_parser("resume", help="Select a Gemini conversation to resume, or pass a keyword, ID, or share link")
+    p_resume.add_argument("target", nargs="?", default=None, help="Search keyword, conversation ID, page URL, or short share link")
     _add_interactive_options(p_resume)
     p_resume.set_defaults(func=_cmd_resume)
 
-    p_list = sub.add_parser("list", help="通过 batchexecute MaZiqc 列出 Agent 会话")
-    p_list.add_argument("--limit", type=int, default=10, help="拉取条数（默认 10）")
-    p_list.add_argument("--all", action="store_true", help="同时列出非 Agent 的全部 Gemini 会话")
-    p_list.add_argument("--allow-unauth", action="store_true", help="允许无登录态时探活")
+    p_list = sub.add_parser("list", help="List Agent conversations through batchexecute MaZiqc")
+    p_list.add_argument("--limit", type=int, default=10, help="Number of conversations to fetch (default: 10)")
+    p_list.add_argument("--all", action="store_true", help="Include regular Gemini conversations")
+    p_list.add_argument("--allow-unauth", action="store_true", help="Check connectivity without signing in")
     _add_color_option(p_list)
     p_list.set_defaults(func=cmd_list)
 
@@ -7592,24 +7666,26 @@ def build_parser() -> argparse.ArgumentParser:
 
         return mcp_server.serve_stdio()
 
-    p_mcp = sub.add_parser("mcp-serve", help="启动标准 MCP Server（默认本地 Stdio；加 --http 启动加固型远程 HTTP/SSE 网关）")
-    p_mcp.add_argument("--http", action="store_true", help="切换为加固型远程 Streamable HTTP + SSE 模式")
-    p_mcp.add_argument("--host", default=None, help="配合 --http 指定监听地址（默认 127.0.0.1）")
-    p_mcp.add_argument("--port", type=int, default=None, help="配合 --http 指定监听端口（默认 18088）")
-    p_mcp.add_argument("--read-only", action="store_true", help="配合 --http 强制只暴露只读 MCP 工具")
-    p_mcp.add_argument("--allow-query-token", action="store_true", help="配合 --http 允许短期子令牌走 ?token=")
-    p_mcp.add_argument("--idle-timeout", type=int, default=None, help="配合 --http 空闲自动熔断关停分钟数")
+    p_mcp = sub.add_parser("mcp-serve", help="Start the MCP server (local stdio by default, hardened remote HTTP/SSE with --http)")
+    p_mcp.add_argument("--http", action="store_true", help="Use hardened remote Streamable HTTP and SSE")
+    p_mcp.add_argument("--host", default=None, help="Listen address for --http (default: 127.0.0.1)")
+    p_mcp.add_argument("--port", type=int, default=None, help="Listen port for --http (default: 18088)")
+    p_mcp.add_argument("--read-only", action="store_true", help="Expose only read-only MCP tools with --http")
+    p_mcp.add_argument("--allow-query-token", action="store_true", help="Allow short-lived child tokens in ?token= with --http")
+    p_mcp.add_argument("--idle-timeout", type=int, default=None, help="Shut down after this many idle minutes with --http")
     _add_color_option(p_mcp)
     p_mcp.set_defaults(func=_cmd_mcp_serve)
 
     def _cmd_mcp_worker(args: argparse.Namespace) -> int:
         import mcp_server
 
-        return mcp_server.run_detached_worker(args.task_id, args.worker_token)
+        token = sys.stdin.buffer.readline(65).strip()
+        if not re.fullmatch(rb"[a-f0-9]{32}", token):
+            return 1
+        return mcp_server.run_detached_worker(args.task_id, token.decode("ascii"))
 
     p_worker = sub.add_parser("_mcp-worker", help=argparse.SUPPRESS)
     p_worker.add_argument("task_id")
-    p_worker.add_argument("worker_token")
     p_worker.set_defaults(func=_cmd_mcp_worker)
 
     try:
@@ -7710,7 +7786,7 @@ def main(argv: list[str] | None = None) -> int:
     try:
         return args.func(args)
     except Exception as exc:  # noqa: BLE001
-        print(f"执行出错: {exc}", file=sys.stderr)
+        print(f"Error: {exc}", file=sys.stderr)
         return 1
 
 

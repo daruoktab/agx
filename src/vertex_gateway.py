@@ -3364,6 +3364,8 @@ def _read_pid_file() -> int | None:
 
 
 def _is_pid_alive(pid: int) -> bool:
+    if os.name == "nt":
+        return False  # os.kill(pid, 0) terminates a Windows process.
     try:
         os.kill(pid, 0)
         return True
@@ -3466,6 +3468,8 @@ def pick_free_gateway_port(host: str, preferred: int = DEFAULT_GW_PORT) -> int:
 
 
 def _cmd_gw_start(args: argparse.Namespace) -> int:
+    if os.name == "nt" and args.daemon:
+        raise RuntimeError("On Windows, run gateway start in the foreground and use Ctrl+C to stop.")
     pal = ga.get_palette(args)
     if args.port is not None:
         port_i = int(args.port)
@@ -3638,6 +3642,8 @@ def _cmd_gw_start(args: argparse.Namespace) -> int:
 
 
 def _cmd_gw_stop(args: argparse.Namespace) -> int:
+    if os.name == "nt":
+        raise RuntimeError("Use Ctrl+C in the foreground gateway terminal on Windows.")
     pal = ga.get_palette(args)
     pid = _read_pid_file()
     if pid is None:

@@ -1,124 +1,60 @@
-<div align="center">
-  <img src="assets/logo.svg" width="84" height="84" alt="agx logo" />
-  <br/>
-  <strong>agx</strong> · <strong>2× Your Antigravity &amp; Gemini Quota</strong>
-  <p>Bridge your independent Gemini Web Agent pool (<code>4 Carbon · Deep Think</code>) into IDE/CLI <code>/model</code> selectors (OpenAI / Anthropic / Vertex), Antigravity Subagents, Tailscale HTTPS MCP &amp; Terminal TUI.</p>
-  <p>
-    <a href="README.md"><strong>English</strong></a> ·
-    <a href="docs/README.zh-CN.md">简体中文</a> ·
-    <a href="docs/README.zh-TW.md">繁體中文</a> ·
-    <a href="docs/README.ja.md">日本語</a> ·
-    <a href="docs/README.ko.md">한국어</a> ·
-    <a href="docs/README.es.md">Español</a> ·
-    <a href="docs/README.fr.md">Français</a> ·
-    <a href="docs/README.de.md">Deutsch</a>
-  </p>
-</div>
+# AGX Research
 
----
+A Windows fork of [xsser/agx](https://github.com/xsser/agx) for public web research in Antigravity. Version **2.0.1** uses the host's built-in tools and keeps Gemini Apps submissions manual.
 
-> [!TIP]
-> **1-Click AI Setup** — Copy and paste this prompt into **Antigravity, Claude Code, Cursor, or Codex** to install, login, mount the MCP server, and set up Tailscale HTTPS automatically:
+## What changed
 
-```text
-Install and configure agx on my machine so I can 2x my Antigravity / Gemini quota. Pause only if macOS Keychain prompts for permission, if I need to paste a fallback browser cURL, or click a Tailscale link:
+| | Upstream AGX | Early Windows prototype | This fork's v2 plugin |
+|---|---|---|---|
+| Research | Gemini Web relay and local tooling | Selected a matching Gemini Web profile for each task | Antigravity searches public sources and cites them |
+| Accounts | Separate Web session | Checked the host identity and managed encrypted Web profiles | Uses the current Antigravity session. No separate AGX login or credential store |
+| Runtime | Python CLI, agents, hooks and MCP | Python workers with Rust checks and Windows DPAPI | Two skills and one rule. No executable, background service, hook or MCP server |
+| Gemini Apps | Automated forwarding | Forwarding guarded by identity checks | A brief you review and submit yourself |
 
-1. Run `./install.sh` in the agx repo and verify `agx --help`.
-2. Run `agx login` — on macOS/Linux it automatically scans local Chromium browsers (Chrome / Arc / Brave / Edge) for `.google.com` sessions, enables seamless auto-renewal, and dynamically adapts to the highest model tier & `/agent` or `/app` capability on my account (use `agx config` if a proxy or multi-account `authuser` is needed).
-3. Run `agx mcp-agent install` to install the `agx-relay` plugin (generates `/gemini-web*` dropdown model items tailored to my account's live models + `flash_lite` Subagent quota-saving forwarder) and register `"agx": {"command": "agx", "args": ["mcp-serve"]}` into `~/.gemini/config/mcp_config.json` safely.
-4. If I also need remote HTTPS MCP access via Tailscale: run `agx mcp-http start --daemon --idle-timeout 60`, run `agx mcp-http funnel on` (show me any Tailscale auth URL if prompted), mint a test token with `agx mcp-http token --ttl 30m`, and print the URL + `tailscale funnel off` teardown command.
+The installed ID remains `agx-relay` so an upgrade replaces the old plugin. The Windows release is built from `plugin/`. The previous runtime in `src/` and the prototype in `experiments/` remain available for comparison and regression tests. Neither is shipped in v2. The older shell installers are outside this Windows workflow.
+
+## Install on Windows
+
+Use PowerShell 7 with the Antigravity CLI installed. Sign in through Antigravity.
+
+```powershell
+git clone https://github.com/daruoktab/agx.git
+cd agx
+.\build.ps1 -Test
+.\agx.ps1 status
 ```
 
----
+For a **new installation**, run `agy plugin install .\dist\antigravity` and open a new conversation. The build also produces a separate Gemini CLI extension in `dist\gemini`. That extension uses Gemini CLI's own sign-in.
 
-<img src="assets/gemini.svg" width="16" height="16" align="absmiddle" /> **How It Doubles (2×) Your Quota**
+For an **existing supported installation**, run `.\migrate.ps1` to check the installed version and global rule first. If the check passes, `.\migrate.ps1 -Apply` backs up both, installs the plugin and updates the single global routing rule. It stops on unrecognized customizations. To roll back, use `.\migrate.ps1 -RestoreFrom '<backup-directory>'` with the path printed during migration. Existing session files are left untouched.
 
-Your Google account has **two separate quota pools**: your IDE/CLI quota (Antigravity / API) and your **Gemini Web Agent sandbox (`gemini.google.com/agent`)**. `agx` turns the Web Agent pool into a local & remote MCP server (`4 Carbon`, `effort=max`) so Antigravity can offload heavy architecture, deep research, and code audits to lightweight subagents without burning your primary quota.
+## How requests are handled
 
-<img src="assets/mcp.svg" width="16" height="16" align="absmiddle" /> **Dropdown Model Selection + `flash_lite` Subagent Relay in Antigravity &amp; Claude Code**
+The always-on rule selects a skill by intent. You can also request a skill explicitly.
 
-1. **1-Command Subagent Selector (`agx mcp-agent install`)** — Generates `/` dropdown entries directly from the real models on your Google account (Ultra / Pro / Free) and offloads all MCP polling into a tiny ~2K `flash_lite` / `haiku` Subagent so your primary model quota is never burned on polling loops:
-
-```bash
-agx mcp-agent install                            # Generates `/gemini-web*` dropdown items + `gemini-web*` flash_lite Subagents
-agx config                                       # Optional: configure proxy, multi-account authuser, browser/profile, or tier mapping
-```
-
-Type `/gemini-web` in any chat input box and pick directly from the dropdown menu (continuous remote `c_xxx` context is preserved across model switches):
-- `/gemini-web` — Interactive single-select popup listing your account's Gemini Web models &amp; Off switch
-- `/gemini-web-carbon` / `/gemini-web-neon` / `/gemini-web-hydrogen` — 1-click dropdown items dynamically tailored to your account's live models (`flash_lite` Subagent relay)
-- `/gemini-web-off` — Exit Subagent forwarding and return to the host model
-
-2. **Or Mount Raw MCP + Delegate via Subagent** (`~/.gemini/config/mcp_config.json`):
-
-```json
-{
-  "mcpServers": {
-    "agx": { "command": "agx", "args": ["mcp-serve"] }
-  }
-}
-```
-
-3. **Subagent Offload Rule** — Paste into Antigravity chat (or save to `.agents/rules/agx-offload.md`):
-
-```markdown
-For deep architecture analysis, second-opinion code reviews, or long research tasks:
-1. Define a subagent with `define_subagent(Name="carbon-web", EnableMCPTools=True, ...)`.
-2. Invoke it with `invoke_subagent(TypeName="carbon-web", Model="flash", ...)` to dispatch the task asynchronously via `agx_task_start` and poll `agx_task_status` (if status is `needs_approval`, ask the user before calling `agx_task_reply(user_confirmed=True)`).
-```
-
-<img src="assets/tailscale.svg" width="16" height="16" align="absmiddle" /> **Public HTTPS MCP via Tailscale Funnel (4 Commands)**
-
-```bash
-./install.sh && agx login                       # Auto-connects local browser + adapts to your account's best model tier!
-agx mcp-http start --daemon --idle-timeout 60   # Local 127.0.0.1:18088 (isolated subpath, zero port conflicts)
-agx mcp-http funnel on                          # Mounts /<192-bit-secret> over HTTPS 443 h2
-agx mcp-http token --ttl 30m                    # Issues 30m self-expiring Bearer token (off: tailscale funnel off)
-```
-
-> Remote Antigravity / Streamable HTTP config (enable `--allow-query-token` first):
-> `{"mcpServers": {"agx-remote": {"url": "https://<device.tailnet.ts.net>/<secret>/mcp?token=<agt1_ttl_token>"}}}`
-
-<img src="assets/vertex.svg" width="16" height="16" align="absmiddle" /> **Select Directly in `/model` &amp; Bottom Model Pickers (OpenAI / Anthropic / Gemini Gateway)**
-
-Want to pick `gemini-4-carbon-max` or `gemini-4-neon-xhigh` straight from your IDE or CLI model selector (like DeepSeek / OpenAI) with full `reasoning_content` streaming and bidirectional local Tool Calling?
-
-```bash
-agx gateway start --daemon                       # Tri-protocol gateway on 127.0.0.1:18080 (auto-avoids busy ports)
-agx connect --show-secrets                       # Print Base URL + API Key for Cursor / Cherry Studio / Cline / Roo Code
-agx connect opencode --write                     # Add agx models directly into OpenCode `/models` (undo: --remove)
-agx connect codex --write                        # Add `[model_providers.agx]` profile to Codex CLI (undo: --remove)
-agx launch claude                                # Isolated Claude Code session where `/model` routes to 4 Carbon / Neon
-agx launch agy                                   # Isolated Antigravity CLI session routed to agx (zero settings.json mutation)
-```
-
-| Protocol Surface | Base URL | Supported Endpoints &amp; Agent Capabilities |
-|---|---|---|
-| **OpenAI Compatible** | `http://127.0.0.1:18080/v1` | `GET /v1/models`, `POST /v1/chat/completions` (`reasoning_content` + `tool_calls`), `POST /v1/responses` (Codex) |
-| **Anthropic Compatible** | `http://127.0.0.1:18080` | `POST /v1/messages` (`thinking` + `signature_delta` + `tool_use` / `tool_result`), `POST /v1/messages/count_tokens` |
-| **Gemini / Vertex AI** | `http://127.0.0.1:18080` | `:generateContent`, `:streamGenerateContent?alt=sse` (`thought` + `functionCall`), `google-genai` SDK |
-
-<img src="assets/gemini.svg" width="16" height="16" align="absmiddle" /> **Terminal TUI &amp; One-Shot CLI**
-
-```bash
-agx                                              # Full-screen TUI (trackpad history scroll + direct mouse drag-to-copy + live tok/s)
-agx resume [keyword]                             # Search & resume 40-200 turns of web history (auto-heals expired Chrome session)
-agx -r https://share.gemini.google/ExAmPlEShArE  # Continue from share short link / URL / c_xxx (add --classic for native scrollback)
-agx chat "Audit @src/mcp_http.py"                # One-shot CLI (@file inlines local text; --output-format json)
-```
-
-| TUI Key / Command | Function |
+| Request | Behavior |
 |---|---|
-| `Trackpad / ↑↓` / `Option+↑↓` | Smooth history scroll via `DECSET 1007` (keeps left-click drag-to-copy intact) / Cycle input history |
-| `Shift+Tab` / `Ctrl+O` / `Ctrl+Q` | Cycle effort (`auto..max`) / Toggle `∴ Thinking` tree (`expanded/compact/off`) / Instant quit |
-| `Ctrl+P` / `/resume` / `/more [N]` | Answer `151`/`154` cards / Switch web chats / Load up to `200` earlier turns (`/top`, `/bottom`) |
-| `/copy [code\|N]` / `/export` | Copy cleaned reply or N-th code block / Export `0600` Markdown |
+| “Find recent papers on passive cooling and compare the evidence.” | `/agx-research` searches public sources, checks dates and cites direct links. |
+| “Explain how authentication works in this repo.” | Stays local. Uses the project's Graphify instructions if available. |
+| “Check the latest API documentation and update this repo.” | Inspects local code, researches only the public API question, then edits and tests locally. |
+| “Draft a prompt I can paste into Gemini Pro.” | `/agx-gemini` prepares a public brief and a plain link. You choose the browser account and submit it. |
 
-**Zero-Trust Public Security**
+Native research uses Antigravity's limits. The plugin does not pool quotas or switch accounts. If the host denies access, the instructions tell the agent to stop. Skills guide model behavior and are not an access-control boundary. Review any text before sharing it externally.
 
-| Protection | Guarantee |
-|---|---|
-| **192-bit Stealth Path** | Unmatched paths return zero-body `404` with scrubbed `Server` headers (invisible to CT scanners) |
-| **HMAC Scoped TTL Tokens** | `agt1` tokens auto-expire, bind to `readonly` or client `CIDR`, support `revoke <jti>`, and ban master keys in URLs |
-| **Fail2Ban & Origin Guard** | 5 failures ban IP for 15m; cross-origin browser `Origin` headers blocked (`403`) against CSRF / DNS rebinding |
-| **No Arbitrary Shell & `0600`** | Zero local shell execution tools, no `@file` expansion in MCP, human `user_confirmed: true` gate on `154` cards, 60m idle auto-stop, and `0600` storage in `~/.config/agx/` |
+## Review upstream changes
+
+Run this from the fork in PowerShell 7.2 or later with Git and an authenticated GitHub CLI.
+
+```powershell
+.\scripts\review-upstream.ps1
+```
+
+The command adds `xsser/agx` as `upstream` if needed, fetches its `main` branch and checks tags and GitHub releases. It leaves your working branch intact. The report in `target/upstream-review.md` lists new commits, paths changed on both sides and suggested areas to inspect. Use `-Offline` for cached commits only.
+
+1. Compare the changes against the last decision recorded in `upstream.json`. Run `git diff (Get-Content -Raw upstream.json | ConvertFrom-Json).commit upstream/main` and `git show <commit>` to inspect specific patches.
+2. Create a review branch with `git switch -c review/upstream-update`. Port relevant fixes or use `git cherry-pick -x <commit>` for a self-contained change. Keep automatic account forwarding and private Web endpoints out of the v2 packages.
+3. Run `.\build.ps1 -Test`. After deciding which changes to accept or skip, run `.\scripts\review-upstream.ps1 -MarkReviewed <full-upstream-commit>` using the latest SHA from the report. This records the reviewed snapshot only if the remote is unchanged. Commit `upstream.json` with your decision.
+
+Keep `origin` pointed at your fork. A normal `git pull --ff-only` on a tracking branch updates it from your own remote. The review command never merges, pushes or executes upstream code.
+
+MIT license. See [LICENSE](LICENSE) for attribution.

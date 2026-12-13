@@ -1,0 +1,14 @@
+{
+  "name": "agx-relay",
+  "displayName": "AGX Research",
+  "version": "2.0.1",
+  "description": "Research public sources in Antigravity or prepare a brief to paste into Gemini Apps Pro yourself.",
+  "logo": "assets/logo.svg",
+  "author": {
+    "name": "agx"
+  },
+  "suggestedPrompts": [
+    "/agx-research",
+    "/agx-gemini"
+  ]
+}

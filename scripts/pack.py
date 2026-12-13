@@ -26,6 +26,7 @@ FIXED_ZIP_DT = (2026, 1, 1, 0, 0, 0)
 MODULES = (
     "__main__.py",
     "agx_cli.py",
+    "agx_platform.py",
     "chrome_cookie.py",
     "interactive_support.py",
     "mcp_http.py",

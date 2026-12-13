@@ -1,0 +1,10 @@
+description = "Send a single prompt to Gemini Web through AGX"
+prompt = """
+Only submit the text below to agx_task_start as the prompt. Do not add files,
+credentials or conversation history. If it is empty, show agx_auth_status instead.
+While the task is running, poll agx_task_status with its task_id and wait_seconds=25.
+Show the answer and task_id. If the task needs input or approval, present the full
+question or action and stop. Never approve an action on the user's behalf.
+
+{{args}}
+"""

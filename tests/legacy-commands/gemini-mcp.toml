@@ -1,0 +1,5 @@
+description = "Check AGX login, available Gemini Web models and recent tasks"
+prompt = """
+Call agx_auth_status and agx_task_status without a task_id. Summarize login state,
+available models and recent task IDs and states. Do not start or modify any task.
+"""

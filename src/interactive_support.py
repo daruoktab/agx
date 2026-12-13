@@ -85,7 +85,7 @@ def extract_prompts_from_text(text: str) -> tuple[str, list[dict[str, Any]]]:
             prompts.append({
                 "kind": "elicitations",
                 "source": "xml_elicitations_group",
-                "message": group_attrs.get("message") or "可选后续方向：",
+                "message": group_attrs.get("message") or "Follow-up options:",
                 "options": options,
             })
         return ""
@@ -121,7 +121,7 @@ def extract_prompts_from_text(text: str) -> tuple[str, list[dict[str, Any]]]:
         prompts.append({
             "kind": "elicitations",
             "source": "xml_followup",
-            "message": "推荐后续追问：",
+            "message": "Suggested follow-up questions:",
             "options": merged_extra,
         })
 
@@ -135,7 +135,7 @@ def extract_prompts_from_text(text: str) -> tuple[str, list[dict[str, Any]]]:
             nonlocal step_idx
             step_idx += 1
             attrs = _parse_xml_attrs(sm.group(1) or "")
-            title = attrs.get("title") or f"步骤 {step_idx}"
+            title = attrs.get("title") or f"Step {step_idx}"
             subtitle = attrs.get("subtitle") or ""
             body = (sm.group(2) or "").strip()
             head = f"{step_idx}. **{title}**" + (f"（{subtitle}）" if subtitle else "")
@@ -242,7 +242,7 @@ def _parse_card_154(payload: Any, card_url: str = "") -> dict[str, Any] | None:
     if not isinstance(payload, list) or len(payload) < 3:
         return None
 
-    title = str(payload[1] or "").strip() if len(payload) > 1 and payload[1] is not None else "操作确认"
+    title = str(payload[1] or "").strip() if len(payload) > 1 and payload[1] is not None else "Confirm action"
     warning = str(payload[2] or "").strip() if len(payload) > 2 and payload[2] is not None else ""
     primary_btns = _extract_action_button(payload[6] if len(payload) > 6 else None, "primary")
     secondary_btns = _extract_action_button(payload[8] if len(payload) > 8 else None, "secondary")
@@ -257,7 +257,7 @@ def _parse_card_154(payload: Any, card_url: str = "") -> dict[str, Any] | None:
             d_label = str(d[1] or "").strip()
             d_content = str(d[2] or "").strip()
             if d_label or d_content:
-                details.append({"icon": icon, "label": d_label or "详情", "content": d_content})
+                details.append({"icon": icon, "label": d_label or "Details", "content": d_content})
 
     if not options and not details and not warning:
         return None
@@ -266,8 +266,8 @@ def _parse_card_154(payload: Any, card_url: str = "") -> dict[str, Any] | None:
         is_cjk = bool(re.search(r"[\u4e00-\u9fff]", f"{title} {warning}"))
         if is_cjk:
             options = [
-                {"label": "允许", "value": "允许", "role": "primary", "done_label": "已允许"},
-                {"label": "不允许", "value": "不允许", "role": "secondary", "done_label": "已拒绝"},
+                {"label": "Allow", "value": "允许", "role": "primary", "done_label": "Allowed"},
+                {"label": "Deny", "value": "不允许", "role": "secondary", "done_label": "Denied"},
             ]
         else:
             options = [
@@ -278,7 +278,7 @@ def _parse_card_154(payload: Any, card_url: str = "") -> dict[str, Any] | None:
         "kind": "action_card",
         "source": "card_154",
         "card_url": card_url,
-        "title": title or "操作确认",
+        "title": title or "Confirm action",
         "warning": warning,
         "footnote": footnote,
         "details": details,
@@ -852,7 +852,7 @@ def run_conversation_picker_cli(
 
             cookie_str = _ga.load_cookie() or cookie_str
         if res.get("auth_expired") and not res.get("conversations"):
-            print(pal.error("当前登录 Cookie 已过期失效，请先在终端运行一次 `agx login` 自动连接本机 Chrome。"))
+            print(pal.error("Your login cookie has expired. Run `agx login` in the terminal to reconnect to Chrome."))
         seen_ids = {c["id"] for c in all_convs}
         for c in res["conversations"]:
             if c["id"] not in seen_ids:
@@ -864,17 +864,17 @@ def run_conversation_picker_cli(
     while True:
         low = filt.lower()
         shown = [c for c in all_convs if (not low or low in c["title"].lower() or low in c["id"].lower())]
-        hdr = f"Gemini 网页历史会话 ({len(shown)}/{len(all_convs)} 条)" + (f" · 过滤: {filt}" if filt else "")
+        hdr = f"Gemini web conversation history ({len(shown)}/{len(all_convs)})" + (f" · Filter: {filt}" if filt else "")
         print(pal.header(hdr))
         if not shown:
-            print(pal.warn("  未匹配到会话。"))
+            print(pal.warn("  No matching conversations."))
         else:
             for idx, c in enumerate(shown[:25], 1):
-                pin = pal.warn(" [置顶]") if c.get("pinned") else ""
+                pin = pal.warn(" [Pinned]") if c.get("pinned") else ""
                 print(f"  {pal.model(f'[{idx:2d}]')} {c['title']}{pin}  {pal.meta(c['id'])}")
-        more_hint = " · n 加载更多" if next_tok else ""
+        more_hint = " · n to load more" if next_tok else ""
         try:
-            raw = input(f"输入编号接续（输入文字过滤{more_hint} · 回车取消）: ").strip()
+            raw = input(f"Enter a number to resume (type to filter{more_hint} · Enter to cancel): ").strip()
         except (EOFError, KeyboardInterrupt):
             print("")
             return None
@@ -889,7 +889,7 @@ def run_conversation_picker_cli(
             idx = int(raw)
             if 1 <= idx <= len(shown[:25]):
                 return str(shown[idx - 1]["id"])
-            print(pal.warn("编号超出范围。"))
+            print(pal.warn("Number out of range."))
             continue
         if raw == "*":
             filt = ""
@@ -957,7 +957,7 @@ def resolve_conversation_target(
     """将 c_xxx、裸 ID、gemini.google.com 会话 URL 或 share.gemini.google 分享短链解析为真实会话坐标与历史轮次。"""
     target = str(raw_target or "").strip()
     if not target:
-        raise ValueError("会话目标不能为空。")
+        raise ValueError("The conversation identifier cannot be empty.")
 
     conv_id = ""
     title = ""
@@ -978,14 +978,15 @@ def resolve_conversation_target(
             share_title = _extract_share_title(share_url)
             if not share_title:
                 raise ValueError(
-                    f"未能从分享链接读取会话标题 ({share_url})。"
-                    "请确认链接可公开访问，或先在浏览器打开后直接传入地址栏中的会话 URL。"
+                    f"Could not read the conversation title from the share link ({share_url}). "
+                    "Check that the link is publicly accessible, or open it in your browser and pass the conversation URL from the address bar."
                 )
             matched = _search_account_conversations_by_title(share_title, state, cookie_str)
             if not matched:
                 raise ValueError(
-                    f'分享链接标题为 "{share_title}"，但在当前账号最近会话中未找到同名对话。'
-                    "若这是他人分享的只读快照，请先在浏览器打开该链接并点击“继续此对话”克隆到你的账号，再用 `agx list --all` 获取新 ID。"
+                    f'No recent conversation in this account matches the share link title "{share_title}". '
+                    "If someone shared a read-only snapshot, open it in your browser and click “Continue this conversation” to copy it to your account. "
+                    "Then run `agx list --all` to find the new ID."
                 )
             conv_id = str(matched["id"])
             title = str(matched.get("title") or share_title)
@@ -999,7 +1000,8 @@ def resolve_conversation_target(
                 source = "title_matched"
             else:
                 raise ValueError(
-                    f"无法识别会话标识: {target}（支持 c_xxx、16位ID、gemini.google.com/app|agent/... URL 或 share.gemini.google/... 分享链接）"
+                    f"Unrecognized conversation identifier: {target}. "
+                    "Use c_xxx, a 16-character ID, a gemini.google.com/app or /agent conversation URL, or a share.gemini.google link."
                 )
 
     turns: list[dict[str, Any]] = []
@@ -1030,38 +1032,38 @@ def render_interactive_prompts_cli(prompts: list[dict[str, Any]], pal: Any) -> N
         kind = p.get("kind")
         if kind == "questionnaire":
             qs = p.get("questions") or []
-            print(pal.header(f"交互选择（共 {len(qs)} 个问题）"))
+            print(pal.header(f"Questionnaire ({len(qs)} total)"))
             for qi, q in enumerate(qs, 1):
-                mode_tag = " [多选]" if q.get("multi") else " [单选]"
+                mode_tag = " [Select multiple]" if q.get("multi") else " [Select one]"
                 print(f"  {pal.accent(f'Q{qi}.')} {q.get('question', '')}{pal.meta(mode_tag)}")
                 for oi, opt in enumerate(q.get("options") or [], 1):
                     print(f"      {pal.model(f'[{oi}]')} {opt.get('label', '')}")
-                print(f"      {pal.meta('[0] 其他（自定义输入）')}")
+                print(f"      {pal.meta('[0] Other (custom answer)')}")
             print("")
         elif kind == "action_card":
-            title = str(p.get("title") or "操作确认")
-            print(pal.warn(f"⚠ 操作确认卡片: {title}"))
+            title = str(p.get("title") or "Confirm action")
+            print(pal.warn(f"⚠ Action confirmation: {title}"))
             if p.get("warning"):
                 print(f"  {pal.error(str(p['warning']))}")
             for d in p.get("details") or []:
-                d_lbl = d.get("label", "详情")
+                d_lbl = d.get("label", "Details")
                 print(f"  {pal.meta(f'[{d_lbl}]')}")
                 for ln in str(d.get("content") or "").splitlines()[:24]:
                     print(f"    {ln}")
                 total_lines = len(str(d.get("content") or "").splitlines())
                 if total_lines > 24:
-                    print(pal.meta(f"    ... (共 {total_lines} 行，已截断预览)"))
+                    print(pal.meta(f"    ... (preview truncated, {total_lines} lines total)"))
             if p.get("footnote"):
                 print(f"  {pal.meta(str(p['footnote']))}")
             btn_parts = [f"[{i}] {opt.get('label', '')}" for i, opt in enumerate(p.get("options") or [], 1)]
-            print(f"  可选操作: {pal.model('   '.join(btn_parts))}")
+            print(f"  Available actions: {pal.model('   '.join(btn_parts))}")
             print("")
         elif kind == "elicitations":
-            msg = str(p.get("message") or "推荐后续选项：")
+            msg = str(p.get("message") or "Suggested follow-up options:")
             print(pal.header(msg))
             for oi, opt in enumerate(p.get("options") or [], 1):
                 print(f"  {pal.model(f'[{oi}]')} {opt.get('label', '')}")
-            print(pal.meta("  （交互模式下输入 /pick [编号] 可直接选中发送）"))
+            print(pal.meta("  (In interactive mode, enter /pick [number] to send an option.)"))
             print("")
 
 
@@ -1093,17 +1095,17 @@ def run_interactive_picker_cli(
         if direct_index is not None:
             if 1 <= direct_index <= len(opts):
                 return str(opts[direct_index - 1]["value"])
-            print(pal.warn(f"编号超出范围（可选 1-{len(opts)}）。"))
+            print(pal.warn(f"Number out of range. Choose 1-{len(opts)}."))
             return None
 
         if not sys.stdin.isatty():
             return None
 
-        print(pal.header(str(primary.get("message") or "选择一项后续方向：")))
+        print(pal.header(str(primary.get("message") or "Choose a follow-up option:")))
         for oi, opt in enumerate(opts, 1):
             print(f"  {pal.model(f'[{oi}]')} {opt.get('label', '')}")
         try:
-            raw = input(f"请选择编号 (1-{len(opts)}，回车取消): ").strip()
+            raw = input(f"Choose a number (1-{len(opts)}, Enter to cancel): ").strip()
         except (EOFError, KeyboardInterrupt):
             print("")
             return None
@@ -1114,12 +1116,12 @@ def run_interactive_picker_cli(
         try:
             idx = int(raw)
         except ValueError:
-            print(pal.warn("无效编号，已取消选择。"))
+            print(pal.warn("Invalid number. Selection canceled."))
             return None
 
         if 1 <= idx <= len(opts):
             return str(opts[idx - 1]["value"])
-        print(pal.warn(f"编号超出范围（可选 1-{len(opts)}）。"))
+        print(pal.warn(f"Number out of range. Choose 1-{len(opts)}."))
         return None
 
 
@@ -1134,7 +1136,7 @@ def run_interactive_picker_cli(
 
         btn_hint = " / ".join(f"{i}={o['label']}" for i, o in enumerate(opts, 1))
         try:
-            raw = input(f"请审阅上述操作后选择 ({btn_hint}，直接回车取消不发送): ").strip()
+            raw = input(f"Review the action above and choose ({btn_hint}, Enter to cancel): ").strip()
         except (EOFError, KeyboardInterrupt):
             print("")
             return None
@@ -1149,7 +1151,7 @@ def run_interactive_picker_cli(
         for o in opts:
             if raw == o.get("label") or raw == o.get("value"):
                 return str(o["value"])
-        print(pal.warn("未匹配到有效操作按钮，已取消。"))
+        print(pal.warn("No matching action. Selection canceled."))
         return None
 
 
@@ -1162,14 +1164,14 @@ def run_interactive_picker_cli(
         for qi, q in enumerate(qs, 1):
             opts = q.get("options") or []
             multi = bool(q.get("multi"))
-            mode_desc = "可逗号多选，如 1,2" if multi else "输入编号"
-            print(f"\n{pal.accent(f'问题 {qi}/{len(qs)}:') } {q.get('question', '')}")
+            mode_desc = "separate choices with commas, e.g. 1,2" if multi else "enter a number"
+            print(f"\n{pal.accent(f'Question {qi}/{len(qs)}:') } {q.get('question', '')}")
             for oi, opt in enumerate(opts, 1):
                 print(f"  {pal.model(f'[{oi}]')} {opt.get('label', '')}")
-            print(f"  {pal.meta('[0] 其他（自定义输入）')}")
+            print(f"  {pal.meta('[0] Other (custom answer)')}")
             while True:
                 try:
-                    raw = input(f"请选择 ({mode_desc}，0 自定义，q 取消): ").strip()
+                    raw = input(f"Choose an answer ({mode_desc}, 0 for custom, q to cancel): ").strip()
                 except (EOFError, KeyboardInterrupt):
                     print("")
                     return None
@@ -1179,7 +1181,7 @@ def run_interactive_picker_cli(
 
                 if raw == "0":
                     try:
-                        custom = input("请输入自定义回答: ").strip()
+                        custom = input("Enter a custom answer: ").strip()
                     except (EOFError, KeyboardInterrupt):
                         print("")
                         return None
@@ -1187,7 +1189,7 @@ def run_interactive_picker_cli(
                     if custom:
                         answers.append(custom)
                         break
-                    print(pal.warn("自定义内容不能为空。"))
+                    print(pal.warn("The custom answer cannot be empty."))
                     continue
                 if multi:
                     parts = [p.strip() for p in re.split(r"[,，\s]+", raw) if p.strip()]
@@ -1202,7 +1204,7 @@ def run_interactive_picker_cli(
                     if valid and picked:
                         answers.append("、".join(picked))
                         break
-                    print(pal.warn(f"请输入有效编号（1-{len(opts)}，多项用逗号分隔）。"))
+                    print(pal.warn(f"Enter numbers from 1 to {len(opts)}, separated by commas."))
                 else:
                     if raw.isdigit() and 1 <= int(raw) <= len(opts):
                         answers.append(str(opts[int(raw) - 1]["value"]))
@@ -1309,22 +1311,22 @@ def expand_at_file_references(prompt_text: str, *, cwd: str | None = None) -> tu
             continue
         real_p = cand.resolve()
         if _is_sensitive_local_path(real_p):
-            raise ValueError(f"出于安全策略，拒绝通过 @file 附带敏感凭据文件: {raw_tok}")
+            raise ValueError(f"@file cannot attach sensitive credential files: {raw_tok}")
         real_key = str(real_p)
         if real_key in seen_resolved:
             continue
         size = real_p.stat().st_size
         if size > MAX_AT_FILE_BYTES:
-            raise ValueError(f"@file 文件过大 ({size} 字节，上限 {MAX_AT_FILE_BYTES} 字节): {raw_tok}")
+            raise ValueError(f"@file attachment is too large ({size} bytes, limit {MAX_AT_FILE_BYTES} bytes): {raw_tok}")
         if total_bytes + size > MAX_AT_TOTAL_BYTES:
-            raise ValueError(f"@file 累计附件体积超限（上限 {MAX_AT_TOTAL_BYTES} 字节）: {raw_tok}")
+            raise ValueError(f"@file attachments exceed the combined limit of {MAX_AT_TOTAL_BYTES} bytes: {raw_tok}")
         raw_bytes = real_p.read_bytes()
         if b"\x00" in raw_bytes[:4096]:
-            raise ValueError(f"@file 仅支持文本文件，检测到二进制内容: {raw_tok}")
+            raise ValueError(f"@file supports text files only. Binary content detected in {raw_tok}.")
         content = raw_bytes.decode("utf-8", errors="replace")
         lang = _EXT_TO_LANG.get(real_p.suffix.lower(), "")
         fence = "````" if "```" in content else "```"
-        blocks.append(f"[附带本地文件: {raw_tok}]\n{fence}{lang}\n{content.rstrip()}\n{fence}")
+        blocks.append(f"[Attached local file: {raw_tok}]\n{fence}{lang}\n{content.rstrip()}\n{fence}")
         seen_resolved.add(real_key)
         total_bytes += size
         attached.append({"ref": raw_tok, "path": real_key, "bytes": size})
@@ -1351,30 +1353,30 @@ def export_conversation_markdown(
     if target.exists() and target.is_dir() and not target.is_symlink():
         target = target / f"agx-export-{safe_cid}.md"
     if target.is_symlink() or (target.exists() and not target.is_file()):
-        raise ValueError(f"拒绝写入非常规文件或符号链接: {target}")
+        raise ValueError(f"Export requires a regular file path. This path is a special file or symbolic link: {target}")
     target.parent.mkdir(parents=True, exist_ok=True)
 
     now_str = _dt.datetime.now().strftime("%Y-%m-%d %H:%M:%S")
     lines: list[str] = [
-        f"# Gemini 会话归档{f'：{title}' if title else ''}",
+        f"# Gemini Conversation Archive{f': {title}' if title else ''}",
         "",
-        f"- 会话 ID: `{conv_id or '(本地新会话)'}`",
-        f"- 导出时间: {now_str}",
-        f"- 轮次数: {len(turns)}",
+        f"- Conversation ID: `{conv_id or '(new local conversation)'}`",
+        f"- Exported: {now_str}",
+        f"- Turns: {len(turns)}",
         "",
     ]
     for idx, t in enumerate(turns, 1):
-        lines.append(f"## 第 {idx} 轮")
+        lines.append(f"## Turn {idx}")
         lines.append("")
         u_txt = str(t.get("user_text") or t.get("prompt") or "").strip()
         if u_txt:
-            lines.append("**用户**")
+            lines.append("**User**")
             lines.append("")
             lines.append(u_txt)
             lines.append("")
         thoughts = list(t.get("thoughts") or [])
         if thoughts:
-            lines.append("<details><summary>思考过程摘要</summary>")
+            lines.append("<details><summary>Thought summary</summary>")
             lines.append("")
             for th in thoughts:
                 lines.append(f"- {th}")

@@ -1,0 +1,6 @@
+{
+  "name": "agx-relay",
+  "version": "2.0.1",
+  "description": "Research with Gemini CLI tools or prepare a brief for manual use in Gemini Apps.",
+  "contextFileName": "GEMINI.md"
+}

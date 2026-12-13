@@ -1,0 +1,16 @@
+[package]
+name = "agx-native"
+version = "0.1.0"
+edition = "2021"
+publish = false
+
+[lib]
+name = "agx_native"
+path = "native/lib.rs"
+crate-type = ["cdylib"]
+
+[dependencies]
+pyo3 = { version = "0.27", features = ["abi3-py310"] }
+
+[features]
+extension-module = ["pyo3/extension-module"]

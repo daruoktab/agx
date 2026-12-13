@@ -1,22 +1,21 @@
 #!/usr/bin/env python3
-"""Gemini Agent Stdio MCP Server 与脱离进程组持久化后台任务引擎。
+"""Gemini Agent stdio MCP server and persistent background task engine.
 
-核心设计：
-- 零第三方依赖（仅 Python 3 标准库 + 同目录 agx_cli / interactive_support）。
-- 严格遵循 MCP stdio JSON-RPC 2.0 换行分帧协议（stdout 仅输出 JSON-RPC 消息，零杂音）。
-- 兼容长驻 MCP 客户端与短生命周期按需 stdio 调用器：
-  每个异步任务均写入 0600 持久化账本并使用独立脱离会话（start_new_session=True）子进程执行，
-  单次 stdio 进程退出后，后台 Worker 仍可稳定跑完长程 Carbon Deep Think 任务。
-- 安全门禁：遇到 154 高危操作确认卡时任务强制进入 `needs_approval`，必须显式传
-  `user_confirmed=true` 才允许提交决定，严禁 MCP 层静默代签。
-- 本地文件隔离契约：MCP 层严格不解析、不自动内联提示词中的 `@file` 本地路径，
-  防止远端网页内容通过间接提示词注入诱导读取本地源码外传。
+Design:
+- Uses the Python 3 standard library and the local agx_cli and interactive_support modules.
+- Uses newline-delimited JSON-RPC 2.0 over MCP stdio. Stdout contains only JSON-RPC messages.
+- Supports both persistent MCP clients and short-lived stdio callers.
+    Each async task is stored in a 0600 ledger and runs in a detached subprocess (start_new_session=True).
+    The background worker can finish long Carbon Deep Think tasks after the stdio process exits.
+- A type-154 action confirmation card moves the task to `needs_approval`.
+    Submission requires explicit `user_confirmed=true` from the MCP caller after user approval.
+- The MCP server leaves local `@file` paths in prompts untouched.
+    This prevents remote content from using prompt injection to read and leak local files.
 """
 
 from __future__ import annotations
 
 import datetime
-import fcntl
 import hashlib
 import json
 import os
@@ -24,14 +23,15 @@ import re
 import signal
 import subprocess
 import sys
+import threading
 import time
-import traceback
 import uuid
 from contextlib import contextmanager
 from pathlib import Path
 from typing import Any, Iterator
 
 import agx_cli as ga
+import agx_platform
 import interactive_support as isup
 
 SERVER_NAME = "agx-mcp"
@@ -45,9 +45,16 @@ MAX_TIMEOUT_SECONDS = 3600
 MIN_TIMEOUT_SECONDS = 30
 MAX_WAIT_SECONDS = 25.0
 
-_REDACT_KEYS = tuple(ga.GOOGLE_SESSION_COOKIE_KEYS) + ("X-Framework-XSRF-Token", "SNlM0e")
+_REDACT_KEYS = tuple(ga.GOOGLE_SESSION_COOKIE_KEYS) + (
+    "X-Framework-XSRF-Token", "SNlM0e", "authorization", "cookie", "set-cookie",
+    "token", "access_token", "refresh_token", "id_token", "worker_token",
+    "api_key", "x-api-key", "password", "client_secret", "raw_preview", "stderr_text",
+    "xsrf_token", "csrf_token", "x-goog-api-key", "GEMINI_COOKIE", "AGX_MCP_TOKEN",
+)
 _SENSITIVE_TEXT_RE = re.compile(
-    r"(?:" + "|".join(re.escape(k) for k in _REDACT_KEYS) + r")\s*[:=]\s*[^\s;\"',}]+",
+    r"\b(?:" + "|".join(re.escape(k) for k in _REDACT_KEYS) + r""")[\\"']*\s*(?:[:=]|%3[ad])"""
+    r"|\b(?:Bearer|SAPISIDHASH|SAPISID1PHASH|SAPISID3PHASH)\s+\S+"
+    r"|[?&]at=|://[^/\s]+:[^/\s]+@|_mcp-worker\b|Diagnostic log:",
     re.I,
 )
 
@@ -56,10 +63,12 @@ def _utc_now_iso() -> str:
     return datetime.datetime.now(datetime.timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
 
 
-def _redact_diagnostic(text: str) -> str:
-    if not text:
-        return ""
-    return _SENSITIVE_TEXT_RE.sub("[REDACTED_CREDENTIAL]", text)
+def _redact_diagnostic(text: str, worker_token: str = "") -> str:
+    # A single header can contain multiple cookies or quoted, multiline values.
+    # Check the entire message before truncation and withhold it as a unit.
+    if (worker_token and worker_token in text) or _SENSITIVE_TEXT_RE.search(text):
+        return "[REDACTED_CREDENTIAL]"
+    return text[:1000]
 
 
 def _tasks_dir() -> Path:
@@ -115,11 +124,11 @@ def _relay_flock(session_key: str) -> Iterator[str]:
     except OSError:
         pass
     try:
-        fcntl.flock(fd, fcntl.LOCK_EX)
+        agx_platform.flock(fd, agx_platform.LOCK_EX)
         yield sk
     finally:
         try:
-            fcntl.flock(fd, fcntl.LOCK_UN)
+            agx_platform.flock(fd, agx_platform.LOCK_UN)
         finally:
             os.close(fd)
 
@@ -129,7 +138,7 @@ def _read_relay_unlocked(session_key: str) -> dict[str, Any]:
     p = _relay_json_path(sk)
     if p.is_file():
         try:
-            loaded = json.loads(p.read_text(encoding="utf-8"))
+            loaded = json.loads(ga.read_private(p, "relay:" + p.stem))
             if isinstance(loaded, dict):
                 loaded.setdefault("session_key", sk)
                 return loaded
@@ -157,20 +166,25 @@ def _write_relay_unlocked(session_key: str, data: dict[str, Any]) -> None:
     p = _relay_json_path(sk)
     data["session_key"] = sk
     data["updated_at"] = _utc_now_iso()
-    tmp = p.with_name(f".{p.name}.tmp.{os.getpid()}.{uuid.uuid4().hex[:6]}")
-    payload = json.dumps(data, ensure_ascii=False, indent=2) + "\n"
-    fd = os.open(str(tmp), os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
+    _write_ledger(p, data, "relay")
+
+
+def _write_ledger(p: Path, data: dict[str, Any], kind: str) -> None:
+    payload = ga.encode_private(json.dumps(data, ensure_ascii=False) + "\n", kind + ":" + p.stem)
+    tmp = p.with_name(f".{p.name}.tmp.{os.getpid()}.{uuid.uuid4().hex}")
+    fd = os.open(str(tmp), os.O_WRONLY | os.O_CREAT | os.O_EXCL | getattr(os, "O_BINARY", 0), 0o600)
     try:
-        os.write(fd, payload.encode("utf-8"))
-        os.fsync(fd)
+        with os.fdopen(fd, "wb") as out:
+            out.write(payload)
+            out.flush()
+            os.fsync(out.fileno())
+        os.replace(tmp, p)
     finally:
-        os.close(fd)
-    os.chmod(tmp, 0o600)
-    os.replace(tmp, p)
+        tmp.unlink(missing_ok=True)
 
 
 def _apply_task_to_relay_unlocked(rel: dict[str, Any], task: dict[str, Any]) -> bool:
-    """将已完成或挂起任务的远端会话坐标幂等合并进已持锁的转发账本。"""
+    """Idempotently merge remote conversation IDs from a finished or paused task into the locked relay ledger."""
     r_gen = str(task.get("relay_generation") or "").strip()
     if r_gen and rel.get("context_generation") and rel.get("context_generation") != r_gen:
         return False
@@ -199,7 +213,7 @@ def _apply_task_to_relay_unlocked(rel: dict[str, Any], task: dict[str, Any]) -> 
 
 
 def _sync_relay_from_completed_task(task: dict[str, Any]) -> None:
-    """后台 Worker 或同步等待收敛后，幂等地将最新远端会话坐标写回宿主转发会话账本。"""
+    """Idempotently save the latest remote conversation IDs to the host relay ledger when the task settles."""
     r_key = str(task.get("relay_session_key") or "").strip()
     if not r_key:
         return
@@ -212,7 +226,7 @@ def _sync_relay_from_completed_task(task: dict[str, Any]) -> None:
 def _validate_task_id(task_id: str) -> str:
     tid = str(task_id or "").strip()
     if not TASK_ID_RE.fullmatch(tid):
-        raise ValueError("无效的 task_id（仅允许 8-64 位小写字母、数字、下划线或连字符）。")
+        raise ValueError("Invalid task_id. Use 8 to 64 lowercase letters, digits, underscores, or hyphens.")
     return tid
 
 
@@ -240,11 +254,11 @@ def _task_flock(task_id: str) -> Iterator[None]:
     except OSError:
         pass
     try:
-        fcntl.flock(fd, fcntl.LOCK_EX)
+        agx_platform.flock(fd, agx_platform.LOCK_EX)
         yield
     finally:
         try:
-            fcntl.flock(fd, fcntl.LOCK_UN)
+            agx_platform.flock(fd, agx_platform.LOCK_UN)
         finally:
             os.close(fd)
 
@@ -254,7 +268,7 @@ def _read_task_unlocked(task_id: str) -> dict[str, Any] | None:
     if not p.is_file():
         return None
     try:
-        data = json.loads(p.read_text(encoding="utf-8"))
+        data = json.loads(ga.read_private(p, "task:" + p.stem))
         return data if isinstance(data, dict) else None
     except Exception:  # noqa: BLE001
         return None
@@ -262,22 +276,15 @@ def _read_task_unlocked(task_id: str) -> dict[str, Any] | None:
 
 def _write_task_unlocked(task_id: str, data: dict[str, Any]) -> None:
     p = _task_json_path(task_id)
-    tmp = p.with_name(f".{p.name}.tmp.{os.getpid()}.{uuid.uuid4().hex[:6]}")
-    payload = json.dumps(data, ensure_ascii=False, indent=2) + "\n"
-    fd = os.open(str(tmp), os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
-    try:
-        os.write(fd, payload.encode("utf-8"))
-        os.fsync(fd)
-    finally:
-        os.close(fd)
-    os.chmod(tmp, 0o600)
-    os.replace(tmp, p)
+    _write_ledger(p, data, "task")
 
 
 def _is_expected_worker_alive(pid: int, task_id: str) -> bool:
-    """校验 PID 存活且命令行确实对应当前 task_id 的 _mcp-worker（防止 OS PID 复用误判/误杀）。"""
+    """Verify the PID is alive and belongs to this task's _mcp-worker, guarding against PID reuse."""
     if not isinstance(pid, int) or pid <= 1:
         return False
+    if os.name == "nt":
+        return agx_platform.worker_event_exists(pid, task_id)
     try:
         os.kill(pid, 0)
     except ProcessLookupError:
@@ -301,27 +308,20 @@ def _is_expected_worker_alive(pid: int, task_id: str) -> bool:
 
 
 def _reconcile_task_unlocked(task_id: str, task: dict[str, Any]) -> dict[str, Any]:
-    """检测僵死或已异常退出的 Worker，将悬挂 running 状态收敛为 failed。"""
+    """Mark a running task as failed if its worker has died or exited unexpectedly."""
     if task.get("status") != "running":
         return task
     pid = int(task.get("worker_pid") or 0)
     started_ts = float(task.get("round_started_ts") or 0.0)
-    # 给刚拉起的子进程短暂宽限期（2 秒），避免 spawn 瞬间误判
+    # Give the new worker a two-second grace period before checking whether it is alive.
     if pid > 1 and _is_expected_worker_alive(pid, task_id):
         return task
     if started_ts > 0 and (time.time() - started_ts) < 2.0:
         return task
-    tail = ""
-    log_p = _task_log_path(task_id)
-    if log_p.is_file():
-        try:
-            tail = _redact_diagnostic(log_p.read_text(encoding="utf-8", errors="replace")[-500:].strip())
-        except OSError:
-            pass
     task["status"] = "failed"
     task["worker_pid"] = 0
     task["updated_at"] = _utc_now_iso()
-    err_msg = "后台 Worker 进程已非正常退出。" + (f" 诊断日志: {tail}" if tail else "")
+    err_msg = "The background worker exited unexpectedly."
     errs = list(task.get("errors") or [])
     if err_msg not in errs:
         errs.append(err_msg)
@@ -331,7 +331,7 @@ def _reconcile_task_unlocked(task_id: str, task: dict[str, Any]) -> dict[str, An
 
 
 def _cleanup_expired_relays() -> None:
-    """清理超过 30 天未活跃的转发会话账本及配对锁文件。"""
+    """Remove relay session ledgers and lock files inactive for more than 30 days."""
     now = time.time()
     try:
         rd = _relays_dir()
@@ -353,7 +353,7 @@ def _cleanup_expired_relays() -> None:
 
 
 def _cleanup_expired_tasks() -> None:
-    """清理超过 7 天的已结束历史任务账本与超过 30 天的过期转发会话账本。"""
+    """Remove finished task ledgers older than seven days and relay ledgers inactive for more than 30 days."""
     _cleanup_expired_relays()
     now = time.time()
     try:
@@ -383,29 +383,30 @@ def _cleanup_expired_tasks() -> None:
 
 
 def _spawn_detached_worker(task_id: str, worker_token: str) -> int:
-    """以 start_new_session=True 脱离当前进程组启动独立后台 Worker，不受父 stdio 进程组退出影响。"""
+    """Start a detached worker with start_new_session=True so it survives the parent stdio process."""
     script_path = ga.get_self_entrypoint_path()
-    log_p = _task_log_path(task_id)
-    log_fd = os.open(str(log_p), os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
-    try:
-        os.chmod(log_p, 0o600)
-    except OSError:
-        pass
     env = dict(os.environ)
     env["AGX_HOME"] = str(ga.BASE_DIR)
+    # Only the task ledger should carry diagnostics. Libraries may print raw responses.
+    proc = subprocess.Popen(
+        [sys.executable, "-I", "-B", "-X", "utf8", str(script_path), "_mcp-worker", task_id],
+        stdin=subprocess.PIPE,
+        stdout=subprocess.DEVNULL,
+        stderr=subprocess.DEVNULL,
+        start_new_session=os.name != "nt",
+        creationflags=subprocess.CREATE_NO_WINDOW if os.name == "nt" else 0,
+        close_fds=True,
+        env=env,
+    )
+    # Reap the child while the MCP host is alive, without delaying its shutdown.
+    threading.Thread(target=proc.wait, daemon=True).start()
+    # Keep the worker nonce off the process command line and out of the environment.
+    assert proc.stdin is not None
     try:
-        proc = subprocess.Popen(
-            [sys.executable, str(script_path), "_mcp-worker", task_id, worker_token],
-            stdin=subprocess.DEVNULL,
-            stdout=log_fd,
-            stderr=log_fd,
-            start_new_session=True,
-            close_fds=True,
-            env=env,
-        )
-        return int(proc.pid)
+        proc.stdin.write(worker_token.encode("ascii") + b"\n")
     finally:
-        os.close(log_fd)
+        proc.stdin.close()
+    return int(proc.pid)
 
 
 def _derive_terminal_status(ok: bool, prompts: list[dict[str, Any]], cancelled: bool) -> str:
@@ -421,9 +422,9 @@ def _derive_terminal_status(ok: bool, prompts: list[dict[str, Any]], cancelled: 
 
 
 def run_detached_worker(task_id: str, worker_token: str) -> int:
-    """独立后台 Worker 入口（由 `agx _mcp-worker <task_id> <token>` 调用）。"""
+    """Background worker entry point for `agx _mcp-worker <task_id>`."""
     tid = _validate_task_id(task_id)
-    cancel_event = _make_sigterm_cancel_event()
+    cancel_event = agx_platform.WorkerEvent(tid) if os.name == "nt" else _make_sigterm_cancel_event()
 
     with _task_flock(tid):
         task = _read_task_unlocked(tid)
@@ -443,7 +444,7 @@ def run_detached_worker(task_id: str, worker_token: str) -> int:
             t = _read_task_unlocked(tid)
             if t and t.get("worker_token") == worker_token:
                 t["status"] = "failed"
-                t["errors"] = ["任务提示词为空。"]
+                t["errors"] = ["Task prompt is empty."]
                 t["worker_pid"] = 0
                 t["updated_at"] = _utc_now_iso()
                 _write_task_unlocked(tid, t)
@@ -489,9 +490,9 @@ def run_detached_worker(task_id: str, worker_token: str) -> int:
     try:
         state, cookie_str = _load_auth_or_auto_refresh(sync_if_missing=True)
         if not state.get("logged_in"):
-            raise RuntimeError("当前未登录 Gemini Agent，请先在终端运行 `agx login` 连接本机 Chrome 或导入 Cookie。")
+            raise RuntimeError("Sign in to Gemini Agent by running `agx login` in your terminal to connect Chrome or import cookies.")
 
-        # 若指定了目标会话/URL/分享链接且尚无父坐标，先解析一次
+        # Resolve the target conversation or link if the parent IDs are still missing.
         raw_conv_target = str(req_cfg.get("conversation_target") or "").strip()
         if raw_conv_target and not conv_id:
             resolved = isup.resolve_conversation_target(raw_conv_target, state, cookie_str, load_turns=True, history_limit=4)
@@ -534,15 +535,15 @@ def run_detached_worker(task_id: str, worker_token: str) -> int:
         for e in summary.get("errors") or []:
             if isinstance(e, dict):
                 cs = ga.format_error_code(e)
-                msg = _redact_diagnostic(str(e.get("message") or e))
+                msg = str(e.get("message") or "Remote request failed.")
                 hint = ga.error_hint_for_code(cs)
-                err_list.append(f"code={cs} {msg}{hint}")
+                err_list.append(_redact_diagnostic(f"code={cs} {msg}{hint}", worker_token))
             else:
-                err_list.append(_redact_diagnostic(str(e)))
+                err_list.append(_redact_diagnostic(str(e), worker_token))
         if result.get("timed_out"):
-            err_list.append(f"流式请求达到 {int(req_cfg.get('timeout') or ga._get_effective_stream_timeout())}s 超时限制。")
+            err_list.append(f"The stream timed out after {int(req_cfg.get('timeout') or ga._get_effective_stream_timeout())} seconds.")
         if not ok and not cancelled and not err_list:
-            err_list.append(_redact_diagnostic(str(result.get("stderr_text") or result.get("raw_preview") or "未知错误")[:300]))
+            err_list.append("The stream failed without a structured error. Check your connection and sign-in.")
 
         raw_ans = str(summary.get("text") or "")
         disp_ans = str(summary.get("display_text") if summary.get("display_text") is not None else raw_ans)
@@ -586,7 +587,7 @@ def run_detached_worker(task_id: str, worker_token: str) -> int:
         _sync_relay_from_completed_task(cur)
         return 0 if ok else 1
     except Exception as exc:  # noqa: BLE001
-        err_detail = _redact_diagnostic(f"{type(exc).__name__}: {exc}")
+        err_detail = _redact_diagnostic(f"{type(exc).__name__}: {exc}", worker_token)
         with _task_flock(tid):
             cur = _read_task_unlocked(tid)
             if cur and cur.get("worker_token") == worker_token:
@@ -595,13 +596,10 @@ def run_detached_worker(task_id: str, worker_token: str) -> int:
                 cur["errors"] = [err_detail]
                 cur["updated_at"] = _utc_now_iso()
                 _write_task_unlocked(tid, cur)
-        traceback.print_exc(file=sys.stderr)
         return 1
 
 
 def _make_sigterm_cancel_event() -> Any:
-    import threading
-
     ev = threading.Event()
 
     def _handle(_signum: int, _frame: Any) -> None:
@@ -613,14 +611,14 @@ def _make_sigterm_cancel_event() -> Any:
 
 
 def _wait_task_briefly(task_id: str, wait_seconds: float) -> dict[str, Any]:
-    """在安全上限内短暂等待任务收敛，兼顾短任务单次完成与长任务不超时。"""
+    """Wait briefly for a task to settle within the allowed time limit."""
     cap = max(0.0, min(float(wait_seconds or 0.0), MAX_WAIT_SECONDS))
     deadline = time.monotonic() + cap
     while True:
         with _task_flock(task_id):
             t = _read_task_unlocked(task_id)
             if t is None:
-                raise ValueError(f"未找到任务: {task_id}")
+                raise ValueError(f"Task not found: {task_id}")
             t = _reconcile_task_unlocked(task_id, t)
         if t.get("status") != "running":
             _sync_relay_from_completed_task(t)
@@ -630,13 +628,29 @@ def _wait_task_briefly(task_id: str, wait_seconds: float) -> dict[str, Any]:
         time.sleep(min(0.4, max(0.05, deadline - time.monotonic())))
 
 
+def _filter_task_fields(value: Any, worker_token: str) -> Any:
+    """Exclude internal fields in nested payloads without rewriting user commands."""
+    if isinstance(value, dict):
+        return {
+            key: _filter_task_fields(item, worker_token)
+            for key, item in value.items()
+            if key not in ("worker_token", "raw_preview", "stderr_text")
+            and not (worker_token and worker_token in str(key))
+        }
+    if isinstance(value, list):
+        return [_filter_task_fields(item, worker_token) for item in value]
+    if isinstance(value, str) and worker_token:
+        return value.replace(worker_token, "[REDACTED_CREDENTIAL]")
+    return value
+
+
 def _public_task_view(task: dict[str, Any], *, max_text_chars: int = 16000) -> dict[str, Any]:
-    """生成给 MCP 调用方的干净结构化任务视图（无内部令牌、限制超长正文防爆上下文）。"""
+    """Build a structured task view for the MCP caller, omitting internal tokens and limiting response length."""
     status = str(task.get("status") or "unknown")
     disp = str(task.get("display_text") or task.get("text") or "")
     truncated = False
     if max_text_chars > 0 and len(disp) > max_text_chars:
-        disp = disp[:max_text_chars] + f"\n... (共 {len(disp)} 字符，已截断；可用 agx_conversation_read 或调大 max_text_chars 查看)"
+        disp = disp[:max_text_chars] + f"\n... (Truncated from {len(disp)} characters. Use agx_conversation_read or increase max_text_chars.)"
         truncated = True
     view: dict[str, Any] = {
         "task_id": task.get("task_id"),
@@ -654,7 +668,7 @@ def _public_task_view(task: dict[str, Any], *, max_text_chars: int = 16000) -> d
         view["live_thoughts"] = list(task.get("live_thoughts") or [])[-6:]
         view["live_statuses"] = list(task.get("live_statuses") or [])[-6:]
         view["live_text_preview"] = str(task.get("live_text_preview") or "")[-600:]
-        view["next_action"] = "任务仍在云端运行，请稍后再次调用 agx_task_status 轮询。"
+        view["next_action"] = "The task is still running remotely. Poll again with agx_task_status."
     else:
         view["display_text"] = disp
         view["text_truncated"] = truncated
@@ -662,21 +676,25 @@ def _public_task_view(task: dict[str, Any], *, max_text_chars: int = 16000) -> d
         view["status_updates"] = list(task.get("status_updates") or [])[-12:]
         view["code_blocks"] = list(task.get("code_blocks") or [])
         view["interactive_prompts"] = list(task.get("interactive_prompts") or [])
-        view["errors"] = list(task.get("errors") or [])
+        # Previously written ledgers can still contain unsanitized errors.
+        view["errors"] = [
+            _redact_diagnostic(str(error), str(task.get("worker_token") or ""))
+            for error in task.get("errors") or []
+        ]
         if status == "needs_approval":
             view["next_action"] = (
-                "云端沙盒弹出了 154 操作确认卡片。请先向终端用户完整展示 interactive_prompts 中的警告与命令详情，"
-                "获得用户明确指示后再调用 agx_task_reply(task_id=..., action_choice=..., user_confirmed=true)。"
+                "The remote sandbox displayed a type-154 action confirmation card. Show the user the full warning and exact command from interactive_prompts. "
+                "After the user explicitly confirms their choice, call agx_task_reply(task_id=..., action_choice=..., user_confirmed=true)."
             )
         elif status == "needs_input":
             view["next_action"] = (
-                "服务端弹出了 151 选择题问卷。请调用 agx_task_reply(task_id=..., questionnaire_answers=[...]) 提交答案继续。"
+                "The server displayed a type-151 questionnaire. Call agx_task_reply(task_id=..., questionnaire_answers=[...]) to submit the answers and continue."
             )
-    return view
+    return _filter_task_fields(view, str(task.get("worker_token") or ""))
 
 
 # ---------------------------------------------------------------------------
-# MCP 工具实现
+# MCP tool handlers
 # ---------------------------------------------------------------------------
 
 def _tool_auth_status(args: dict[str, Any]) -> dict[str, Any]:
@@ -723,12 +741,12 @@ def _tool_auth_status(args: dict[str, Any]) -> dict[str, Any]:
         "defaults": defaults,
         "available_models": models,
         "sync_error": sync_error,
-        "remediation": "" if state.get("logged_in") else "请在终端运行 `agx login` 导入并同步最新浏览器 Cookie。",
+        "remediation": "" if state.get("logged_in") else "Run `agx login` in your terminal to import and sync current browser cookies.",
     }
 
 
 def _load_auth_or_auto_refresh(*, sync_if_missing: bool = False) -> tuple[dict[str, Any], str]:
-    """加载会话态与 Cookie；若缓存已标记掉线但绑定了本机 Chrome，后台无感刷新一次。"""
+    """Load the session and cookies. If marked signed out and linked to local Chrome, try one background refresh."""
     state = ga.load_state()
     cookie_str = ga.load_cookie()
     if sync_if_missing and cookie_str and not state.get("synced_at"):
@@ -748,7 +766,7 @@ def _load_auth_or_auto_refresh(*, sync_if_missing: bool = False) -> tuple[dict[s
 def _tool_conversations_list(args: dict[str, Any]) -> dict[str, Any]:
     state, cookie_str = _load_auth_or_auto_refresh()
     if not state.get("logged_in"):
-        raise RuntimeError("当前未登录或 Cookie 已过期，请先在终端运行 `agx login` 连接本机 Chrome。")
+        raise RuntimeError("Sign-in is required or the cookies have expired. Run `agx login` in your terminal to connect Chrome.")
     limit = max(1, min(int(args.get("limit", 25) or 25), 50))
     include_all = bool(args.get("include_all", True))
     page_token = str(args.get("page_token") or "").strip() or None
@@ -762,7 +780,7 @@ def _tool_conversations_list(args: dict[str, Any]) -> dict[str, Any]:
         page_token=page_token,
     )
     if res.get("auth_expired") and not res.get("conversations"):
-        raise RuntimeError("当前登录 Cookie 已过期失效，请在宿主机终端运行一次 `agx login` 连接本机 Chrome。")
+        raise RuntimeError("The sign-in cookies have expired. Run `agx login` in the host terminal to connect Chrome.")
     convs = list(res.get("conversations") or [])
     if query:
         convs = [c for c in convs if query in str(c.get("title") or "").lower() or query in str(c.get("id") or "").lower()]
@@ -778,10 +796,10 @@ def _tool_conversations_list(args: dict[str, Any]) -> dict[str, Any]:
 def _tool_conversation_read(args: dict[str, Any]) -> dict[str, Any]:
     target = str(args.get("conversation") or "").strip()
     if not target:
-        raise ValueError("缺少必填参数 `conversation`（支持 c_xxx、网页 URL 或 share.gemini.google 分享短链）。")
+        raise ValueError("Missing required parameter `conversation`. Provide a c_xxx ID, a Gemini Web URL, or a share.gemini.google link.")
     state, cookie_str = _load_auth_or_auto_refresh()
     if not state.get("logged_in"):
-        raise RuntimeError("当前未登录或 Cookie 已过期，请先在终端运行 `agx login` 连接本机 Chrome。")
+        raise RuntimeError("Sign-in is required or the cookies have expired. Run `agx login` in your terminal to connect Chrome.")
     limit = max(1, min(int(args.get("limit", 8) or 8), 20))
     max_chars = max(200, min(int(args.get("max_chars_per_turn", 4000) or 4000), 30000))
     include_thoughts = bool(args.get("include_thoughts", False))
@@ -819,12 +837,12 @@ def _tool_task_start(args: dict[str, Any]) -> dict[str, Any]:
     _cleanup_expired_tasks()
     prompt = str(args.get("prompt") or "").strip()
     if not prompt:
-        raise ValueError("缺少必填参数 `prompt`。")
+        raise ValueError("Missing required parameter `prompt`.")
 
-    # 校验模型/effort/通道/子模式参数，早失败不建脏任务
+    # Validate the model, effort, transport, and feature mode before creating the task.
     state, _ = _load_auth_or_auto_refresh()
     if not state.get("logged_in"):
-        raise RuntimeError("当前未登录或 Cookie 已过期，请先在终端运行 `agx login` 连接本机 Chrome。")
+        raise RuntimeError("Sign-in is required or the cookies have expired. Run `agx login` in your terminal to connect Chrome.")
 
     model_arg = str(args.get("model") or "").strip() or None
     effort_arg = str(args.get("effort") or "").strip() or None
@@ -835,7 +853,7 @@ def _tool_task_start(args: dict[str, Any]) -> dict[str, Any]:
     if effort_arg is not None:
         ga.resolve_effort_spec(effort_arg)
     if transport_arg is not None and transport_arg not in ("http", "webchannel"):
-        raise ValueError("`transport` 仅支持 'http' 或 'webchannel'。")
+        raise ValueError("`transport` must be 'http' or 'webchannel'.")
 
     def_to = ga._get_effective_stream_timeout()
     timeout_s = max(MIN_TIMEOUT_SECONDS, min(int(args.get("timeout", def_to) or def_to), MAX_TIMEOUT_SECONDS))
@@ -887,7 +905,7 @@ def _tool_task_start(args: dict[str, Any]) -> dict[str, Any]:
 def _tool_task_status(args: dict[str, Any]) -> dict[str, Any]:
     raw_tid = str(args.get("task_id") or "").strip()
     if not raw_tid:
-        # 列出近期所有本地 MCP 任务摘要
+        # List summaries of recent local MCP tasks.
         items: list[dict[str, Any]] = []
         for p in sorted(_tasks_dir().glob("*.json"), key=lambda x: x.stat().st_mtime, reverse=True)[:20]:
             tid = p.stem
@@ -921,26 +939,26 @@ def _tool_task_reply(args: dict[str, Any]) -> dict[str, Any]:
     with _task_flock(tid):
         task = _read_task_unlocked(tid)
         if task is None:
-            raise ValueError(f"未找到任务: {tid}")
+            raise ValueError(f"Task not found: {tid}")
         task = _reconcile_task_unlocked(tid, task)
         cur_status = str(task.get("status") or "")
         if cur_status == "running":
-            raise RuntimeError(f"任务 {tid} 仍在运行中，请等待完成或先调用 agx_task_cancel。")
+            raise RuntimeError(f"Task {tid} is still running. Wait for it to finish or call agx_task_cancel first.")
 
         prompts = list(task.get("interactive_prompts") or [])
         reply_text = ""
 
-        # 分支 1：154 操作确认卡片强制安全门禁
+        # Enforce the approval gate for type-154 action confirmation cards.
         if cur_status == "needs_approval":
             action_card = next((p for p in prompts if p.get("kind") == "action_card"), None)
-            if not bool(args.get("user_confirmed", False)):
+            if args.get("user_confirmed") is not True:
                 raise PermissionError(
-                    "安全门禁拦截：当前任务处于 `needs_approval`（154 操作确认卡片）。"
-                    "必须先向终端用户展示风险提示与完整命令详情并取得明确确认，然后携带 `user_confirmed: true` 与 `action_choice` 提交。"
+                    "Approval is required. The task is in `needs_approval` for a type-154 action confirmation card. "
+                    "Show the user the full risk warning and exact command. After explicit confirmation, submit `user_confirmed: true` and `action_choice`."
                 )
             choice = str(args.get("action_choice") or args.get("prompt") or "").strip()
             if not choice:
-                raise ValueError("请提供 `action_choice`（例如卡片中的 '允许' 或 '不允许'）。")
+                raise ValueError("Provide `action_choice` using the exact button value or label from the card.")
             if action_card:
                 valid_vals = {
                     str(o.get("value") or "").strip()
@@ -950,20 +968,20 @@ def _tool_task_reply(args: dict[str, Any]) -> dict[str, Any]:
                     for o in (action_card.get("options") or [])
                 }
                 if valid_vals and choice not in valid_vals:
-                    raise ValueError(f"`action_choice` 必须是卡片提供的按钮之一: {sorted(valid_vals)}")
+                    raise ValueError(f"`action_choice` must match one of the card's buttons: {sorted(valid_vals)}")
             reply_text = choice
 
-        # 分支 2：151 多题选择问卷结构化作答
+        # Submit structured answers to a type-151 questionnaire.
         elif args.get("questionnaire_answers") is not None:
             q_answers = args.get("questionnaire_answers")
             if not isinstance(q_answers, list) or not q_answers:
-                raise ValueError("`questionnaire_answers` 必须是非空字符串数组。")
+                raise ValueError("`questionnaire_answers` must be a non-empty array of strings.")
             q_card = next((p for p in prompts if p.get("kind") == "questionnaire"), None)
             if not q_card:
-                raise ValueError("当前任务末轮没有待回答的 151 选择题问卷。")
+                raise ValueError("The latest task turn has no type-151 questionnaire to answer.")
             qs = q_card.get("questions") or []
             if len(q_answers) != len(qs):
-                raise ValueError(f"题目数量不匹配：需要 {len(qs)} 个答案，实际收到 {len(q_answers)} 个。")
+                raise ValueError(f"Expected {len(qs)} answers, received {len(q_answers)}.")
             st_loc, _ = _load_auth_or_auto_refresh()
             reply_text = isup.format_questionnaire_answer(
                 qs,
@@ -971,23 +989,23 @@ def _tool_task_reply(args: dict[str, Any]) -> dict[str, Any]:
                 locale=ga._get_effective_locale(st_loc),
             )
 
-        # 分支 3：按编号选中 Elicitations 推荐方向
+        # Select a suggested follow-up by its index.
         elif args.get("elicitation_index") is not None:
             idx = int(args["elicitation_index"])
             el_card = next((p for p in prompts if p.get("kind") == "elicitations"), None)
             if not el_card:
-                raise ValueError("当前任务末轮没有推荐追问选项。")
+                raise ValueError("The latest task turn has no suggested follow-ups.")
             opts = el_card.get("options") or []
             if not (1 <= idx <= len(opts)):
-                raise ValueError(f"`elicitation_index` 超出范围（可选 1-{len(opts)}）。")
+                raise ValueError(f"`elicitation_index` is out of range. Choose from 1 to {len(opts)}.")
             reply_text = str(opts[idx - 1]["value"])
 
-        # 分支 4：常规续聊追问
+        # Continue the conversation with a follow-up prompt.
         else:
             reply_text = str(args.get("prompt") or "").strip()
 
         if not reply_text:
-            raise ValueError("缺少回复内容：请提供 `prompt`、`questionnaire_answers`、`action_choice` 或 `elicitation_index`。")
+            raise ValueError("Missing reply. Provide `prompt`, `questionnaire_answers`, `action_choice`, or `elicitation_index`.")
 
         prev_req = dict(task.get("pending_request") or {})
         def_rep_to = ga._get_effective_stream_timeout()
@@ -1030,7 +1048,7 @@ def _parse_mcp_model_and_effort(
     raw_effort: str | None,
     state: dict[str, Any],
 ) -> tuple[str | None, str | None]:
-    """解析 MCP 模型与思考强度（兼容 `carbon-max`、`gemini-4-neon-xhigh` 等组合写法）。"""
+    """Parse the model and effort, including combined forms such as `carbon-max` and `gemini-4-neon-xhigh`."""
     m_val = str(raw_model or "").strip() or None
     e_val = str(raw_effort or "").strip().lower() or None
     if m_val is not None:
@@ -1068,7 +1086,7 @@ def _parse_mcp_model_and_effort(
 
 
 def _build_mcp_selectable_catalog(state: dict[str, Any]) -> list[dict[str, Any]]:
-    """根据当前登录账号 `available_models` 动态构造可选模型目录（离线未同步时回退通用预设）。"""
+    """Build the model catalog from the account's available_models, with presets as an offline fallback."""
     avail = state.get("available_models")
     if isinstance(avail, list) and avail:
         catalog: list[dict[str, Any]] = []
@@ -1142,12 +1160,12 @@ def _validate_mcp_feature_arg(raw_val: Any, state: dict[str, Any]) -> str | None
         return ga._normalize_feature_mode_key("auto", state)
     norm = ga._normalize_feature_mode_key(s, state)
     if norm not in ga.FEATURE_MODE_MAP:
-        raise ValueError(f"`feature_mode` 仅支持: auto, {', '.join(ga.FEATURE_MODE_MAP.keys())}。")
+        raise ValueError(f"`feature_mode` must be one of: auto, {', '.join(ga.FEATURE_MODE_MAP.keys())}.")
     return norm
 
 
 def _tool_mcp_model(args: dict[str, Any]) -> dict[str, Any]:
-    """在 MCP 转发通道内部查看可选模型、热切换模型/思考强度、或开关/重置会话上下文转发绑定。"""
+    """List models and update model, effort, or context relay settings."""
     state, cookie_str = _load_auth_or_auto_refresh()
     raw_sk = str(args.get("session_key") or "default").strip()
     m_val, e_val = _parse_mcp_model_and_effort(args.get("model"), args.get("effort"), state)
@@ -1158,7 +1176,7 @@ def _tool_mcp_model(args: dict[str, Any]) -> dict[str, Any]:
     resolved_bind: dict[str, Any] | None = None
     if bind_conv:
         if not state.get("logged_in"):
-            raise RuntimeError("当前未登录 Gemini Agent，请先在终端运行 `agx login`。")
+            raise RuntimeError("Sign in to Gemini Agent by running `agx login` in your terminal.")
         resolved_bind = isup.resolve_conversation_target(bind_conv, state, cookie_str, load_turns=True, history_limit=2)
 
     if bool(args.get("update_global", False)) and (m_val or e_val or f_val):
@@ -1272,15 +1290,15 @@ def _tool_mcp_model(args: dict[str, Any]) -> dict[str, Any]:
 
 
 def _tool_relay_chat(args: dict[str, Any]) -> dict[str, Any]:
-    """主 Agent 透明上下文转发入口：按 session_key 自动延续同一条 Gemini Web 会话上下文并应用会话内所选 MCP 模型。"""
+    """Relay the main agent's prompt to the Gemini Web conversation and model bound to the session key."""
     _cleanup_expired_tasks()
     user_prompt = str(args.get("prompt") or "").strip()
     if not user_prompt:
-        raise ValueError("缺少必填参数 `prompt`。")
+        raise ValueError("Missing required parameter `prompt`.")
 
     state, cookie_str = _load_auth_or_auto_refresh()
     if not state.get("logged_in"):
-        raise RuntimeError("当前未登录或 Cookie 已过期，请先在终端运行 `agx login` 连接本机 Chrome。")
+        raise RuntimeError("Sign-in is required or the cookies have expired. Run `agx login` in your terminal to connect Chrome.")
 
     raw_sk = str(args.get("session_key") or "default").strip()
     m_override, e_override = _parse_mcp_model_and_effort(args.get("model"), args.get("effort"), state)
@@ -1301,7 +1319,7 @@ def _tool_relay_chat(args: dict[str, Any]) -> dict[str, Any]:
     with _relay_flock(raw_sk) as sk:
         rel = _read_relay_unlocked(sk)
 
-        # 检查上一轮任务是否仍在运行或等待用户确认 154/151 卡片（除非显式 reset_context 或切换绑定会话）
+        # Check for a running or paused prior task unless the context is being reset or rebound.
         prev_tid = str(rel.get("last_task_id") or "").strip()
         bypass_prev = bool(args.get("reset_context", False)) or (resolved_bind is not None)
         if prev_tid and not bypass_prev and TASK_ID_RE.fullmatch(prev_tid):
@@ -1312,15 +1330,15 @@ def _tool_relay_chat(args: dict[str, Any]) -> dict[str, Any]:
                     p_status = str(prev_t.get("status") or "")
                     if p_status == "running":
                         raise RuntimeError(
-                            f"当前会话上一轮任务 ({prev_tid}) 仍在云端运行中；请调用 agx_task_status(task_id='{prev_tid}', wait_seconds=25) 等待结果，或调用 agx_task_cancel 终止后再发新消息。"
+                            f"The previous task ({prev_tid}) is still running remotely. Call agx_task_status(task_id='{prev_tid}', wait_seconds=25) to wait, or call agx_task_cancel before sending a new message."
                         )
                     if p_status in ("needs_approval", "needs_input"):
                         _apply_task_to_relay_unlocked(rel, prev_t)
                         _write_relay_unlocked(sk, rel)
                         raise RuntimeError(
-                            f"当前会话挂起在交互卡片状态 ({p_status}, task_id='{prev_tid}')；请先向用户展示卡片并调用 agx_task_reply(task_id='{prev_tid}', ...) 提交回复。"
+                            f"This session is waiting for a response to an interaction card ({p_status}, task_id='{prev_tid}'). Show the card to the user, then call agx_task_reply(task_id='{prev_tid}', ...) with the response."
                         )
-                    # 原地幂等合并上一轮已完成任务的最新远端坐标，消除 Worker 释放 _task_flock 到获取 _relay_flock 间的跨进程竞态窗口
+                    # Merge remote IDs from the previous task under the relay lock to cover the gap between worker locks.
                     _apply_task_to_relay_unlocked(rel, prev_t)
 
         if bool(args.get("reset_context", False)):
@@ -1376,7 +1394,7 @@ def _tool_relay_chat(args: dict[str, Any]) -> dict[str, Any]:
             ctx_gen = uuid.uuid4().hex[:12]
             rel["context_generation"] = ctx_gen
 
-        # 组装转发载荷：仅在远端尚未建立会话（首轮或重置后首轮）注入 prior_context，防止历史重复叠加
+        # Include prior context only on the first turn of a remote conversation to avoid duplicating history.
         prompt_sections: list[str] = []
         prior_ctx = str(args.get("prior_context") or "").strip()
         if prior_ctx and not conv_id:
@@ -1445,9 +1463,11 @@ def _tool_task_cancel(args: dict[str, Any]) -> dict[str, Any]:
     with _task_flock(tid):
         task = _read_task_unlocked(tid)
         if task is None:
-            raise ValueError(f"未找到任务: {tid}")
+            raise ValueError(f"Task not found: {tid}")
         pid = int(task.get("worker_pid") or 0)
-        if pid > 1 and _is_expected_worker_alive(pid, tid):
+        if os.name == "nt" and pid > 1:
+            killed = agx_platform.worker_event_exists(pid, tid, cancel=True)
+        elif pid > 1 and _is_expected_worker_alive(pid, tid):
             try:
                 pgid = os.getpgid(pid)
                 if pgid == pid and pgid != os.getpgrp():
@@ -1459,7 +1479,7 @@ def _tool_task_cancel(args: dict[str, Any]) -> dict[str, Any]:
                 pass
         task["status"] = "cancelled"
         task["worker_pid"] = 0
-        task["worker_token"] = uuid.uuid4().hex  # 使旧 Worker 后续写回失效
+        task["worker_token"] = uuid.uuid4().hex  # Prevent the previous worker from writing back after cancellation.
         task["updated_at"] = _utc_now_iso()
         _write_task_unlocked(tid, task)
     return {"task_id": tid, "status": "cancelled", "signal_sent": killed}
@@ -1468,11 +1488,11 @@ def _tool_task_cancel(args: dict[str, Any]) -> dict[str, Any]:
 TOOL_DEFINITIONS: list[dict[str, Any]] = [
     {
         "name": "agx_auth_status",
-        "description": "只读检查本机 agx（Gemini 网页版 Agent）登录状态、Cookie 健康度、默认配置与账号实时可用模型清单。",
+        "description": "Check local AGX sign-in, cookie health, defaults, and models available to the current Gemini Web account. Read-only.",
         "inputSchema": {
             "type": "object",
             "properties": {
-                "verify": {"type": "boolean", "description": "是否联网重新同步并验证登录态（默认 false）", "default": False},
+                "verify": {"type": "boolean", "description": "Refresh session data online and verify sign-in.", "default": False},
             },
             "additionalProperties": False,
         },
@@ -1480,14 +1500,14 @@ TOOL_DEFINITIONS: list[dict[str, Any]] = [
     },
     {
         "name": "agx_conversations_list",
-        "description": "只读列出账号在 Gemini 网页版中的历史聊天列表（支持关键字过滤与分页游标）。",
+        "description": "List the account's Gemini Web conversations with optional filtering and pagination. Read-only.",
         "inputSchema": {
             "type": "object",
             "properties": {
-                "limit": {"type": "integer", "minimum": 1, "maximum": 50, "default": 25, "description": "每页拉取条数"},
-                "include_all": {"type": "boolean", "default": True, "description": "是否包含非 Agent 的全部普通网页会话"},
-                "query": {"type": "string", "description": "可选：按标题或会话 ID 子串过滤"},
-                "page_token": {"type": "string", "description": "可选：上一页返回的 next_page_token"},
+                "limit": {"type": "integer", "minimum": 1, "maximum": 50, "default": 25, "description": "Number of conversations per page."},
+                "include_all": {"type": "boolean", "default": True, "description": "Include regular Gemini Web conversations as well as Agent conversations."},
+                "query": {"type": "string", "description": "Filter by a substring of the title or conversation ID."},
+                "page_token": {"type": "string", "description": "The next_page_token returned by the previous page."},
             },
             "additionalProperties": False,
         },
@@ -1495,14 +1515,14 @@ TOOL_DEFINITIONS: list[dict[str, Any]] = [
     },
     {
         "name": "agx_conversation_read",
-        "description": "只读读取指定 Gemini 网页历史对话内容、父坐标、代码块与交互卡片（支持 c_xxx、网页 URL 或 share.gemini.google 分享短链）。",
+        "description": "Read a Gemini Web conversation, including parent IDs, code blocks, and interaction cards. Read-only.",
         "inputSchema": {
             "type": "object",
             "properties": {
-                "conversation": {"type": "string", "description": "必填：会话 ID（c_xxx）、gemini.google.com 会话链接或 share.gemini.google 分享短链"},
-                "limit": {"type": "integer", "minimum": 1, "maximum": 20, "default": 8, "description": "拉取最近轮数"},
-                "max_chars_per_turn": {"type": "integer", "minimum": 200, "maximum": 30000, "default": 4000, "description": "每轮正文最大返回字符数"},
-                "include_thoughts": {"type": "boolean", "default": False, "description": "是否返回思考过程摘要"},
+                "conversation": {"type": "string", "description": "Conversation ID (c_xxx), gemini.google.com conversation URL, or share.gemini.google link."},
+                "limit": {"type": "integer", "minimum": 1, "maximum": 20, "default": 8, "description": "Number of recent turns to fetch."},
+                "max_chars_per_turn": {"type": "integer", "minimum": 200, "maximum": 30000, "default": 4000, "description": "Maximum characters of response text per turn."},
+                "include_thoughts": {"type": "boolean", "default": False, "description": "Include summaries of the model's thinking."},
             },
             "required": ["conversation"],
             "additionalProperties": False,
@@ -1511,18 +1531,18 @@ TOOL_DEFINITIONS: list[dict[str, Any]] = [
     },
     {
         "name": "agx_task_start",
-        "description": "向 Gemini 网页版 Agent/云端容器异步派发任务或续聊，立即返回 task_id（兼容长程 Carbon Deep Think，不受短超时或 stdio 进程回收影响）。",
+        "description": "Start or continue a Gemini Web Agent task asynchronously and return a task ID. Tasks can outlive the stdio process.",
         "inputSchema": {
             "type": "object",
             "properties": {
-                "prompt": {"type": "string", "description": "必填：任务描述或提问内容"},
-                "conversation": {"type": "string", "description": "可选：续聊目标（c_xxx、网页 URL 或分享短链）"},
-                "model": {"type": "string", "description": "可选：模型代号（carbon / neon / hydrogen / auto），默认沿用 agx 全局配置"},
-                "effort": {"type": "string", "description": "可选：思考强度（auto / low / medium / high / max）"},
-                "feature_mode": {"type": "string", "enum": ["auto", "remy", "janus", "vesper", "chat"], "description": "可选：Agent 子模式（auto 自动检测 / remy 标准沙盒 / janus 设备操控 / vesper / chat 普通网页对话）"},
-                "transport": {"type": "string", "enum": ["http", "webchannel"], "description": "可选：传输通道"},
-                "timeout": {"type": "integer", "minimum": 30, "maximum": 3600, "default": 600, "description": "后台任务流式空闲超时秒数（默认 600，持续收到思考或正文期间自动续期）"},
-                "wait_seconds": {"type": "number", "minimum": 0, "maximum": 25, "default": 0, "description": "可选：启动后短暂等待秒数（0 表示立即异步返回，>0 可让短任务一次拿结果）"},
+                "prompt": {"type": "string", "description": "Task description or question."},
+                "conversation": {"type": "string", "description": "Conversation to continue. Accepts a c_xxx ID, Gemini Web URL, or share link."},
+                "model": {"type": "string", "description": "Model alias (carbon, neon, hydrogen, or auto). Defaults to the global AGX setting."},
+                "effort": {"type": "string", "description": "Thinking effort (auto, low, medium, high, or max)."},
+                "feature_mode": {"type": "string", "enum": ["auto", "remy", "janus", "vesper", "chat"], "description": "Agent mode. Use auto for detection, remy for the standard sandbox, janus for device control, or chat for a regular Web conversation."},
+                "transport": {"type": "string", "enum": ["http", "webchannel"], "description": "Transport to use."},
+                "timeout": {"type": "integer", "minimum": 30, "maximum": 3600, "default": 600, "description": "Stream idle timeout in seconds. Receiving text or thinking updates resets the timer."},
+                "wait_seconds": {"type": "number", "minimum": 0, "maximum": 25, "default": 0, "description": "Seconds to wait after starting. Set to 0 to return immediately."},
             },
             "required": ["prompt"],
             "additionalProperties": False,
@@ -1531,13 +1551,13 @@ TOOL_DEFINITIONS: list[dict[str, Any]] = [
     },
     {
         "name": "agx_task_status",
-        "description": "只读查询异步任务进度与结果（状态：running / needs_input / needs_approval / completed / failed / cancelled）；不传 task_id 则列出近期本地任务。",
+        "description": "Read task progress and results or list recent local tasks. Statuses are running, needs_input, needs_approval, completed, failed, and cancelled.",
         "inputSchema": {
             "type": "object",
             "properties": {
-                "task_id": {"type": "string", "description": "可选：任务 ID；省略时列出近期任务摘要"},
-                "wait_seconds": {"type": "number", "minimum": 0, "maximum": 25, "default": 0, "description": "可选：长轮询等待秒数（最多 25s）"},
-                "max_text_chars": {"type": "integer", "minimum": 500, "maximum": 60000, "default": 16000, "description": "返回正文最大字符数"},
+                "task_id": {"type": "string", "description": "Task ID. Omit to list recent tasks."},
+                "wait_seconds": {"type": "number", "minimum": 0, "maximum": 25, "default": 0, "description": "Seconds to wait for a status change, up to 25."},
+                "max_text_chars": {"type": "integer", "minimum": 500, "maximum": 60000, "default": 16000, "description": "Maximum characters of response text."},
             },
             "additionalProperties": False,
         },
@@ -1545,22 +1565,22 @@ TOOL_DEFINITIONS: list[dict[str, Any]] = [
     },
     {
         "name": "agx_task_reply",
-        "description": "对已有任务续发下一轮消息、提交 151 选择题答案或经用户确认后响应 154 操作确认卡（154 确认卡强制要求 user_confirmed=true）。",
+        "description": "Continue a task, answer a type-151 questionnaire, or respond to a type-154 action card after explicit user confirmation with user_confirmed=true.",
         "inputSchema": {
             "type": "object",
             "properties": {
-                "task_id": {"type": "string", "description": "必填：目标任务 ID"},
-                "prompt": {"type": "string", "description": "常规续聊文本"},
-                "questionnaire_answers": {"type": "array", "items": {"type": "string"}, "description": "回答 151 多题选择问卷的有序答案数组"},
-                "action_choice": {"type": "string", "description": "响应 154 操作确认卡的按钮文本（如 '允许' 或 '不允许'）"},
-                "user_confirmed": {"type": "boolean", "default": False, "description": "154 安全确认门禁：仅在已向终端用户展示完整风险并获明确同意后才可设为 true"},
-                "elicitation_index": {"type": "integer", "minimum": 1, "description": "按 1-based 编号选中推荐追问选项"},
-                "model": {"type": "string", "description": "可选：续聊时热切换模型代号（carbon / neon / hydrogen / auto）"},
-                "effort": {"type": "string", "description": "可选：续聊时覆盖思考强度（auto / low / medium / high / max）"},
-                "feature_mode": {"type": "string", "enum": ["auto", "remy", "janus", "vesper", "chat"], "description": "可选：覆盖 Agent 子模式"},
-                "transport": {"type": "string", "enum": ["http", "webchannel"], "description": "可选：覆盖传输通道"},
-                "timeout": {"type": "integer", "minimum": 30, "maximum": 3600, "description": "可选：覆盖本轮流式空闲超时秒数"},
-                "wait_seconds": {"type": "number", "minimum": 0, "maximum": 25, "default": 0, "description": "可选：短暂等待秒数"},
+                "task_id": {"type": "string", "description": "Target task ID."},
+                "prompt": {"type": "string", "description": "Follow-up message."},
+                "questionnaire_answers": {"type": "array", "items": {"type": "string"}, "description": "Ordered answers to a type-151 questionnaire."},
+                "action_choice": {"type": "string", "description": "Exact button value or label from the type-154 action confirmation card."},
+                "user_confirmed": {"type": "boolean", "default": False, "description": "Set to true only after showing the user the full risk warning and exact command and obtaining explicit approval."},
+                "elicitation_index": {"type": "integer", "minimum": 1, "description": "One-based index of a suggested follow-up."},
+                "model": {"type": "string", "description": "Override the model for this turn (carbon, neon, hydrogen, or auto)."},
+                "effort": {"type": "string", "description": "Override thinking effort for this turn (auto, low, medium, high, or max)."},
+                "feature_mode": {"type": "string", "enum": ["auto", "remy", "janus", "vesper", "chat"], "description": "Override the Agent mode."},
+                "transport": {"type": "string", "enum": ["http", "webchannel"], "description": "Override the transport."},
+                "timeout": {"type": "integer", "minimum": 30, "maximum": 3600, "description": "Override the stream idle timeout for this turn, in seconds."},
+                "wait_seconds": {"type": "number", "minimum": 0, "maximum": 25, "default": 0, "description": "Seconds to wait for the result."},
             },
             "required": ["task_id"],
             "additionalProperties": False,
@@ -1569,11 +1589,11 @@ TOOL_DEFINITIONS: list[dict[str, Any]] = [
     },
     {
         "name": "agx_task_cancel",
-        "description": "终止正在运行的后台任务 Worker，保留已完成的会话上下文坐标。",
+        "description": "Stop a running background task and retain saved conversation IDs.",
         "inputSchema": {
             "type": "object",
             "properties": {
-                "task_id": {"type": "string", "description": "必填：要终止的任务 ID"},
+                "task_id": {"type": "string", "description": "ID of the task to stop."},
             },
             "required": ["task_id"],
             "additionalProperties": False,
@@ -1582,19 +1602,19 @@ TOOL_DEFINITIONS: list[dict[str, Any]] = [
     },
     {
         "name": "agx_mcp_model",
-        "description": "在 Gemini MCP 转发通道内部列出可选模型（4 Carbon / 4 Neon / 4 Hydrogen / Auto）、热切换当前会话或全局的 MCP 模型与思考强度（auto..max）、开启/关闭持久转发态或重置远端会话上下文。",
+        "description": "List relay models (4 Carbon, 4 Neon, 4 Hydrogen, Auto), change model and effort for a session or globally, toggle relay, or reset remote conversation context.",
         "inputSchema": {
             "type": "object",
             "properties": {
-                "session_key": {"type": "string", "default": "default", "description": "宿主会话标识（建议传当前宿主 conversationId，以实现按会话独立绑定上下文与模型）"},
-                "model": {"type": "string", "description": "可选：要切换的 MCP 模型（carbon / neon / hydrogen / auto / carbon-max / neon-xhigh 或 16 位 modeId）；省略时仅查询"},
-                "effort": {"type": "string", "description": "可选：要切换的思考强度（auto / low / medium / high / max）"},
-                "feature_mode": {"type": "string", "enum": ["auto", "remy", "janus", "vesper", "chat"], "description": "可选：Agent 子模式"},
-                "relay_enabled": {"type": "boolean", "description": "可选：开启(true)或关闭(false)当前宿主会话的 Subagent 自动转发钩子"},
-                "subagent_id": {"type": "string", "description": "可选：绑定负责本会话转发的常驻轻量 Subagent conversationId 以便后续轮次零开销复用"},
-                "reset_context": {"type": "boolean", "default": False, "description": "可选：清空已绑定的远端 conversation_id 以开启新上下文（保留当前所选模型）"},
-                "bind_conversation": {"type": "string", "description": "可选：将当前转发会话绑定到指定 Gemini 网页会话（c_xxx、URL 或分享短链）"},
-                "update_global": {"type": "boolean", "default": False, "description": "可选：是否同时写入全局默认模型配置"},
+                "session_key": {"type": "string", "default": "default", "description": "Host session key. Use the host conversationId to give each session its own context and model."},
+                "model": {"type": "string", "description": "Model alias (e.g. carbon, neon, hydrogen, auto, carbon-max, or neon-xhigh) or 16-character mode ID. Omit to query the current model."},
+                "effort": {"type": "string", "description": "Thinking effort (auto, low, medium, high, or max)."},
+                "feature_mode": {"type": "string", "enum": ["auto", "remy", "janus", "vesper", "chat"], "description": "Agent mode."},
+                "relay_enabled": {"type": "boolean", "description": "Enable or disable the automatic subagent relay hook for this host session."},
+                "subagent_id": {"type": "string", "description": "Subagent conversationId to reuse for relay in later turns."},
+                "reset_context": {"type": "boolean", "default": False, "description": "Clear the bound remote conversation and retain the selected model."},
+                "bind_conversation": {"type": "string", "description": "Bind this relay session to a Gemini Web conversation by ID, URL, or share link."},
+                "update_global": {"type": "boolean", "default": False, "description": "Also save the model settings as global defaults."},
             },
             "additionalProperties": False,
         },
@@ -1602,24 +1622,24 @@ TOOL_DEFINITIONS: list[dict[str, Any]] = [
     },
     {
         "name": "agx_relay_chat",
-        "description": "主 Agent 透明上下文转发专用入口：自动按 session_key 持久化绑定并接续同一条 Gemini Web 远端会话上下文，使用 agx_mcp_model 选定的模型与思考强度执行对话（默认等待最多 25 秒返回结果；超长思考任务返回 running 与 task_id 供 agx_task_status 续查）。",
+        "description": "Relay a message to the Gemini Web conversation bound to session_key using the configured model and effort. Waits up to 25 seconds by default. If still running, returns a task ID to poll with agx_task_status.",
         "inputSchema": {
             "type": "object",
             "properties": {
-                "prompt": {"type": "string", "description": "必填：本轮用户输入或主 Agent 执行本地工具后的回传信息"},
-                "session_key": {"type": "string", "default": "default", "description": "宿主会话标识（传宿主 conversationId 即可自动维持多轮连续上下文）"},
-                "prior_context": {"type": "string", "description": "可选：从普通会话中途切入 MCP 转发模式时，首轮附带的此前历史对话摘要（已建连后自动忽略防重复）"},
-                "local_context": {"type": "string", "description": "可选：主 Agent 在本地工作区读取的相关代码片段、diff 或命令输出"},
-                "model": {"type": "string", "description": "可选：切换或覆盖本会话的 MCP 模型（carbon / neon / hydrogen / auto）"},
-                "effort": {"type": "string", "description": "可选：切换或覆盖思考强度（auto / low / medium / high / max）"},
-                "feature_mode": {"type": "string", "enum": ["auto", "remy", "janus", "vesper", "chat"], "description": "可选：Agent 子模式"},
-                "persist_model": {"type": "boolean", "default": True, "description": "若传了 model/effort，是否持久保存为该 session_key 后续轮次的默认 MCP 模型"},
-                "relay_enabled": {"type": "boolean", "description": "可选：同步更新该会话的持久转发开关状态"},
-                "subagent_id": {"type": "string", "description": "可选：记录执行本次转发的 Subagent conversationId，供宿主下一轮通过 send_message 复用"},
-                "bind_conversation": {"type": "string", "description": "可选：绑定接续指定网页会话（c_xxx、URL 或分享短链）"},
-                "reset_context": {"type": "boolean", "default": False, "description": "可选：重置远端上下文并开启全新会话"},
-                "timeout": {"type": "integer", "minimum": 30, "maximum": 3600, "default": 600, "description": "后台流式空闲超时秒数"},
-                "wait_seconds": {"type": "number", "minimum": 0, "maximum": 25, "default": 25, "description": "同步等待秒数（默认 25s，短中任务单次调用直出回复）"},
+                "prompt": {"type": "string", "description": "The user's message or the main agent's local tool results for this turn."},
+                "session_key": {"type": "string", "default": "default", "description": "Host session key. Use the host conversationId to preserve context across turns."},
+                "prior_context": {"type": "string", "description": "Summary of earlier host turns when starting a relay. Used only before a remote conversation is established."},
+                "local_context": {"type": "string", "description": "Relevant workspace snippets, diffs, or command output supplied by the main agent."},
+                "model": {"type": "string", "description": "Change or override the session model (carbon, neon, hydrogen, or auto)."},
+                "effort": {"type": "string", "description": "Change or override thinking effort (auto, low, medium, high, or max)."},
+                "feature_mode": {"type": "string", "enum": ["auto", "remy", "janus", "vesper", "chat"], "description": "Agent mode."},
+                "persist_model": {"type": "boolean", "default": True, "description": "Save the supplied model or effort as session defaults for future turns."},
+                "relay_enabled": {"type": "boolean", "description": "Update the session's persistent relay state."},
+                "subagent_id": {"type": "string", "description": "Record the relay subagent's conversationId for reuse with send_message on the next turn."},
+                "bind_conversation": {"type": "string", "description": "Bind to an existing Gemini Web conversation by ID, URL, or share link."},
+                "reset_context": {"type": "boolean", "default": False, "description": "Reset remote context and start a new conversation."},
+                "timeout": {"type": "integer", "minimum": 30, "maximum": 3600, "default": 600, "description": "Background stream idle timeout in seconds."},
+                "wait_seconds": {"type": "number", "minimum": 0, "maximum": 25, "default": 25, "description": "Seconds to wait for the response. Defaults to 25."},
             },
             "required": ["prompt"],
             "additionalProperties": False,
@@ -1659,14 +1679,14 @@ def _handle_jsonrpc_message(msg: dict[str, Any], *, readonly: bool = False) -> d
     method = str(msg.get("method") or "")
     params = msg.get("params") if isinstance(msg.get("params"), dict) else {}
 
-    # 通知消息无 id，不返回响应
+    # JSON-RPC notifications have no ID and receive no response.
     if msg_id is None:
         return None
 
     if method == "initialize":
         client_ver = str(params.get("protocolVersion") or "").strip()
         chosen_ver = client_ver if client_ver in SUPPORTED_PROTOCOL_VERSIONS else SUPPORTED_PROTOCOL_VERSIONS[0]
-        mode_note = "（当前会话受限于 readonly 只读安全策略）" if readonly else ""
+        mode_note = " (this session is read-only)" if readonly else ""
         return {
             "jsonrpc": "2.0",
             "id": msg_id,
@@ -1675,9 +1695,9 @@ def _handle_jsonrpc_message(msg: dict[str, Any], *, readonly: bool = False) -> d
                 "capabilities": {"tools": {"listChanged": False}},
                 "serverInfo": {"name": SERVER_NAME, "version": SERVER_VERSION},
                 "instructions": (
-                    f"通过 agx MCP 调用本机已登录的 Gemini 网页版 Agent/云端容器{mode_note}。"
-                    "长任务请用 agx_task_start + agx_task_status 异步轮询；"
-                    "若状态返回 needs_approval（154 操作确认卡），必须先向用户展示风险与命令原文并取得同意后再调 agx_task_reply(user_confirmed=true)。"
+                    f"Use AGX MCP to access the signed-in Gemini Web Agent{mode_note}. "
+                    "For long tasks, use agx_task_start and poll with agx_task_status. "
+                    "If a type-154 card returns needs_approval, show the user the full warning and exact command. Obtain explicit approval before calling agx_task_reply(user_confirmed=true)."
                 ),
             },
         }
@@ -1704,7 +1724,7 @@ def _handle_jsonrpc_message(msg: dict[str, Any], *, readonly: bool = False) -> d
                 "id": msg_id,
                 "result": {
                     "isError": True,
-                    "content": [{"type": "text", "text": "参数错误: arguments 必须是 JSON 对象。"}],
+                    "content": [{"type": "text", "text": "Invalid arguments: expected a JSON object."}],
                 },
             }
         if readonly and tool_name not in READONLY_TOOL_NAMES:
@@ -1715,7 +1735,7 @@ def _handle_jsonrpc_message(msg: dict[str, Any], *, readonly: bool = False) -> d
                     "isError": True,
                     "content": [{
                         "type": "text",
-                        "text": f"安全策略拦截: 当前令牌或远程网关处于只读模式 (readonly)，禁止调用写操作工具 `{tool_name}`。",
+                        "text": f"The token or remote gateway is read-only. Tool `{_redact_diagnostic(tool_name)}` requires write access.",
                     }],
                 },
             }
@@ -1724,7 +1744,7 @@ def _handle_jsonrpc_message(msg: dict[str, Any], *, readonly: bool = False) -> d
             return {
                 "jsonrpc": "2.0",
                 "id": msg_id,
-                "error": {"code": -32601, "message": f"未知工具: {tool_name}"},
+                "error": {"code": -32601, "message": f"Unknown tool: {_redact_diagnostic(tool_name)}"},
             }
         try:
             result_obj = handler(tool_args)
@@ -1751,12 +1771,12 @@ def _handle_jsonrpc_message(msg: dict[str, Any], *, readonly: bool = False) -> d
     return {
         "jsonrpc": "2.0",
         "id": msg_id,
-        "error": {"code": -32601, "message": f"Method not found: {method}"},
+        "error": {"code": -32601, "message": f"Method not found: {_redact_diagnostic(method)}"},
     }
 
 
 def serve_stdio() -> int:
-    """运行标准 stdio JSON-RPC 2.0 MCP Server（严格保持 stdout 纯净）。"""
+    """Run the MCP server over stdio JSON-RPC 2.0, reserving stdout for protocol messages."""
     for raw_line in sys.stdin:
         line = raw_line.lstrip("\ufeff").strip()
         if not line:

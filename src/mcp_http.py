@@ -21,7 +21,6 @@ from __future__ import annotations
 import argparse
 import base64
 import datetime
-import fcntl
 import hashlib
 import hmac
 import http.server
@@ -46,6 +45,7 @@ from pathlib import Path
 from typing import Any, Callable, Iterator
 
 import agx_cli as ga
+import agx_platform
 import mcp_server as ms
 
 DEFAULT_MCP_HTTP_HOST = "127.0.0.1"
@@ -100,7 +100,7 @@ def _cfg_flock() -> Iterator[None]:
                 os.chmod(lp, 0o600)
             except OSError:
                 pass
-            fcntl.flock(fd, fcntl.LOCK_EX)
+            agx_platform.flock(fd, agx_platform.LOCK_EX)
         _CFG_FLOCK_DEPTH += 1
         try:
             yield
@@ -108,7 +108,7 @@ def _cfg_flock() -> Iterator[None]:
             _CFG_FLOCK_DEPTH -= 1
             if _CFG_FLOCK_DEPTH == 0 and fd is not None:
                 try:
-                    fcntl.flock(fd, fcntl.LOCK_UN)
+                    agx_platform.flock(fd, agx_platform.LOCK_UN)
                 finally:
                     os.close(fd)
 
@@ -1116,7 +1116,7 @@ def _read_daemon_pid() -> int:
 
 
 def _is_mcp_http_pid_alive(pid: int) -> bool:
-    if pid <= 1:
+    if os.name == "nt" or pid <= 1:
         return False
     try:
         os.kill(pid, 0)
@@ -1333,6 +1333,8 @@ def _print_status_card(cfg: dict[str, Any], *, show_secrets: bool, pal: Any) -> 
 def cmd_mcp_http(args: argparse.Namespace) -> int:
     pal = ga.get_palette(args)
     action = getattr(args, "mcp_http_action", None) or "status"
+    if os.name == "nt" and (action == "stop" or getattr(args, "daemon", False)):
+        raise RuntimeError("On Windows, run mcp-http start in the foreground and use Ctrl+C to stop.")
 
     if action == "init":
         cfg, created = ensure_mcp_http_config(

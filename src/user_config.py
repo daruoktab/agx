@@ -15,7 +15,6 @@ from __future__ import annotations
 
 import argparse
 import copy
-import fcntl
 import json
 import os
 import sys
@@ -24,6 +23,8 @@ import uuid
 from contextlib import contextmanager
 from pathlib import Path
 from typing import Any, Callable, Iterator
+
+import agx_platform
 
 DEFAULT_USER_CONFIG: dict[str, Any] = {
     "auth": {
@@ -147,7 +148,7 @@ def _config_flock() -> Iterator[None]:
                 os.chmod(lp, 0o600)
             except OSError:
                 pass
-            fcntl.flock(fd, fcntl.LOCK_EX)
+            agx_platform.flock(fd, agx_platform.LOCK_EX)
         _CFG_FLOCK_DEPTH += 1
         try:
             yield
@@ -155,7 +156,7 @@ def _config_flock() -> Iterator[None]:
             _CFG_FLOCK_DEPTH -= 1
             if _CFG_FLOCK_DEPTH == 0 and fd is not None:
                 try:
-                    fcntl.flock(fd, fcntl.LOCK_UN)
+                    agx_platform.flock(fd, agx_platform.LOCK_UN)
                 finally:
                     os.close(fd)
 
